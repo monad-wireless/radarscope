@@ -1,0 +1,12 @@
+# radarscope inside the container image. compose.yaml maps the radar's two serial
+# ports to these fixed names. Set the access token with the RADARSCOPE_TOKEN variable.
+[source]
+cli_port = "/dev/ttyUSB0"
+data_port = "/dev/ttyUSB1"
+
+[server]
+host = "0.0.0.0"
+port = 8765
+
+[recording]
+dir = "/data/recordings"

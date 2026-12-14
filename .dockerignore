@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+.pytest_cache
+.ruff_cache
+__pycache__
+*.pyc
+recordings
+radarscope.toml
+tests
+docs
+dist
+.DS_Store

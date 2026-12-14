@@ -1,0 +1,154 @@
+name: CI
+
+# check    lint, tests on every supported Python, script syntax
+# image    build the container image, smoke-test it, publish it to GHCR
+# release  on a v* tag: wheel, sdist and a GitHub release with the changelog section
+#
+# Hosted minutes are billed per job, so the Python versions run inside one job and a
+# push that touches only documentation starts nothing.
+
+on:
+  pull_request:
+    paths-ignore: ['docs/**', '*.md']
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['docs/**', '*.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Lock file matches pyproject
+        run: uv lock --check
+      - name: Lint
+        run: uv run --locked ruff check .
+      - name: App script syntax
+        run: node --check src/radarscope/static/app.js
+      - name: Tests on each supported Python
+        run: |
+          for py in 3.12 3.13 3.14; do
+            echo "::group::Python $py"
+            uv run --locked --python "$py" pytest -q
+            echo "::endgroup::"
+          done
+      - name: The reader runs on a bare Python with pyserial only
+        run: uv run --no-project --with pyserial python -m py_compile src/radarscope/reader.py
+
+  image:
+    needs: check
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: docker/setup-buildx-action@v4
+      - name: Resolve version
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/radarscope/__init__.py)
+          test -n "$version"
+          if [ "$REF_TYPE" = tag ]; then
+            test "$REF_NAME" = "v$version"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Image tags and labels
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ghcr.io/monad-wireless/radarscope
+          flavor: latest=false
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=long
+      - name: Build the image that will be tested and published
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: radarscope:test
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            REVISION=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke test (replay through the image, no radar)
+        run: uv run --locked python tests/smoke_image.py --image radarscope:test
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request' && github.repository == 'monad-wireless/radarscope'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish the tested image
+        if: github.event_name != 'pull_request' && github.repository == 'monad-wireless/radarscope'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r image; do
+            [ -n "$image" ] || continue
+            docker tag radarscope:test "$image"
+            docker push "$image"
+            echo "Published $image from $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          done <<< "$IMAGE_TAGS"
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: image
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+      - name: Build the wheel and the sdist
+        run: uv build
+      - name: Changelog section of this version
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version="${REF_NAME#v}"
+          awk -v v="$version" '
+            /^## / { on = ($0 ~ "^## \\[" v "\\]") }
+            on && !/^## / { print }
+          ' CHANGELOG.md > notes.md
+          test -s notes.md || { echo "CHANGELOG.md has no section for $version"; exit 1; }
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+        run: gh release create "$REF_NAME" dist/* --title "radarscope ${REF_NAME#v}" --notes-file notes.md --verify-tag

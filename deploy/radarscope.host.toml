@@ -1,0 +1,12 @@
+# radarscope on the radar host: the sensor is on local serial ports.
+[source]
+cli_port = "/dev/serial/by-id/usb-Silicon_Labs_CP2105_Dual_USB_to_UART_Bridge_Controller_01310664-if00-port0"
+data_port = "/dev/serial/by-id/usb-Silicon_Labs_CP2105_Dual_USB_to_UART_Bridge_Controller_01310664-if01-port0"
+
+[server]
+# No login exists. Every client that reaches this port can view and start recordings.
+host = "0.0.0.0"
+port = 8765
+
+[recording]
+dir = "/home/monad/radarscope-recordings"

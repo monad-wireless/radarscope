@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>radarscope</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%231a6091' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%231a6091'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<nav id="nav" aria-label="Views">
+  <div class="brand"><span class="logo" aria-hidden="true"></span>radarscope</div>
+  <a href="#/live" data-view="live"><span class="ico">◉</span><span>Live</span></a>
+  <a href="#/room" data-view="room"><span class="ico">▦</span><span>Room</span></a>
+  <a href="#/recordings" data-view="recordings"><span class="ico">●</span><span>Recordings</span></a>
+  <a href="#/system" data-view="system"><span class="ico">⚙</span><span>System</span></a>
+  <div class="navfoot muted" id="version"></div>
+</nav>
+
+<div id="shell">
+  <header id="top">
+    <div id="conn" class="pill down" role="status">Connecting…</div>
+    <div id="streaminfo" class="muted"></div>
+    <div class="spacer"></div>
+    <button id="backlive" class="ghost" hidden>Back to live sensor</button>
+    <button id="quickrec" title="Start or stop a recording (key R)">● Record</button>
+  </header>
+  <div id="banner" hidden></div>
+
+  <main>
+    <!-- LIVE ------------------------------------------------------------------>
+    <section id="view-live" class="view">
+      <div class="hero card">
+        <div class="scene"><span id="scenedot" class="dot"></span><span id="scenelabel">Waiting for the radar…</span></div>
+        <div id="scenetext" class="muted"></div>
+        <div class="timeline">
+          <canvas id="timeline" height="22"></canvas>
+          <div class="legend" id="timelinelegend"></div>
+        </div>
+      </div>
+      <div class="grid2">
+        <div class="card">
+          <h2>3D scene</h2>
+          <p class="help">One dot is one point the radar detected in the last 2 seconds. <b class="c-moving">Orange</b> dots move at walking pace (at least 0.4 m/s toward or away from the radar). Grey dots are static. The black diamond is the radar; the grey frame is its field of view. Open markers are classified targets. Height is rough (58° resolution). Drag to rotate.</p>
+          <div id="scene3d" class="plot tall"></div>
+        </div>
+        <div class="col">
+          <div class="card">
+            <div class="row"><h2>Top view</h2>
+              <div class="seg" id="mapsel" role="tablist">
+                <button data-map="micro" class="on">Still people</button><button data-map="activity">Change now</button>
+              </div>
+            </div>
+            <p class="help" id="maphelp"></p>
+            <div id="map" class="plot mid"></div>
+          </div>
+          <div class="card">
+            <h2 id="breathtitle">Chest motion</h2>
+            <p class="help">Slow motion (0.1 to 0.7 Hz) of the strongest still target, in arbitrary units. One full wave would be one breath. A rate shows only when the pattern repeats.</p>
+            <div id="breath" class="plot low"></div>
+          </div>
+          <div class="card">
+            <h2>Targets</h2>
+            <div id="targets" class="tablewrap"></div>
+          </div>
+          <div class="card">
+            <h2>What happened</h2>
+            <p class="help">Each change of the scene since you opened this page, newest first.</p>
+            <div id="events" class="tablewrap"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ROOM ------------------------------------------------------------------>
+    <section id="view-room" class="view" hidden>
+      <div class="card">
+        <div class="row">
+          <h2>Room model</h2>
+          <div class="spacer"></div>
+          <button id="roomscan"></button>
+          <button id="roomreset" class="ghost">Reset model</button>
+        </div>
+        <p class="help">The model grows while the radar runs. It has three layers. <b>Floor image</b>: static reflectivity by distance and direction, averaged over all frames; bright arcs are surfaces, sharp in distance (4.4 cm) and smeared sideways (15° beam). It has no height and is drawn at the radar's height. <b>Reflectors</b>: static points seen in at least 30 % of the frames, at their mean position. <b>Walked</b>: 0.2 m cells where a moving body was detected. Use the room-scan profile for more reflectors; walk the room in the presence profile to fill the walked layer.</p>
+        <div class="stats" id="roomstats"></div>
+        <div id="room3d" class="plot xtall"></div>
+        <p class="help">Limits: one fixed radar cannot resolve shapes. Left/right and up/down signs are not verified, angles are not calibrated, and nothing is checked against a tape measure.</p>
+      </div>
+    </section>
+
+    <!-- RECORDINGS ------------------------------------------------------------>
+    <section id="view-recordings" class="view" hidden>
+      <div class="card">
+        <h2>New recording</h2>
+        <p class="help">A recording stores the raw radar frames and a note. It can be replayed here later, through the same processing.</p>
+        <form id="recform" class="row wrap">
+          <label>Label <input id="reclabel" required placeholder="seated-couch" maxlength="60"></label>
+          <label class="grow">Note <input id="recnote" placeholder="who, where, what happens" maxlength="300"></label>
+          <button id="recbtn" type="submit">● Start recording</button>
+        </form>
+        <div id="recstate" class="muted"></div>
+      </div>
+      <div class="card">
+        <div class="row"><h2>Recordings</h2><div class="spacer"></div><button id="recrefresh" class="ghost">Refresh</button></div>
+        <div id="reclist" class="tablewrap"></div>
+        <div id="analysis"></div>
+      </div>
+    </section>
+
+    <!-- SYSTEM ---------------------------------------------------------------->
+    <section id="view-system" class="view" hidden>
+      <div class="grid2 even">
+        <div class="card"><h2>Stream</h2><div id="sysstream" class="tablewrap"></div></div>
+        <div class="card">
+          <h2>Radar profile</h2>
+          <p class="help">The profile is the list of commands sent to the radar. Switching it restarts the sensor (about 3 seconds).</p>
+          <div class="row wrap"><select id="profilesel"></select><button id="profileapply">Use this profile</button></div>
+          <div id="sysprofile" class="tablewrap"></div>
+          <details><summary>Commands sent to the radar</summary><pre id="profiletext"></pre></details>
+        </div>
+        <div class="card">
+          <h2>How the scene is classified</h2>
+          <div id="sysrules" class="tablewrap"></div>
+        </div>
+        <div class="card">
+          <h2>What this instrument cannot do</h2>
+          <ul class="plain">
+            <li>It did not detect breathing of a seated person at 2.3 m (103 s recording, 14 Dec 2026).</li>
+            <li>Nobody measured its false-alarm rate in an empty room with the presence profile.</li>
+            <li>It cannot tell two people apart at the same distance within about 15° of direction.</li>
+            <li>It cannot resolve the shape of furniture: one fixed radar, 15° × 58° angular resolution.</li>
+            <li id="authnote">Anyone who reaches this port can view the stream. Without an access token in the service config, anyone can also record, replay and delete.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<div id="toasts" aria-live="polite"></div>
+<dialog id="dlg">
+  <form method="dialog">
+    <h2 id="dlgtitle"></h2>
+    <p id="dlgtext"></p>
+    <input id="dlginput" type="password" autocomplete="off" hidden>
+    <div class="row end"><button value="cancel" class="ghost" type="submit">Cancel</button><button value="ok" id="dlgok" type="submit">OK</button></div>
+  </form>
+</dialog>
+<script src="/static/vendor/plotly.min.js"></script>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

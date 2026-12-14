@@ -1,0 +1,39 @@
+# radarscope beside the radar. The host needs Docker only: no Python, no pyserial.
+#
+#   docker compose up -d            # run
+#   docker compose logs -f          # the reader's CLI dialogue and the web server
+#   docker compose down             # stop; the reader sends sensorStop first
+#
+# Find the two ports with `ls -l /dev/serial/by-id/`. The CLI port ends in -if00-port0
+# and the data port in -if01-port0. Put them in a .env file beside this one:
+#
+#   RADARSCOPE_CLI_PORT=/dev/serial/by-id/usb-Silicon_Labs_CP2105_..._<serial>-if00-port0
+#   RADARSCOPE_DATA_PORT=/dev/serial/by-id/usb-Silicon_Labs_CP2105_..._<serial>-if01-port0
+#   RADARSCOPE_TOKEN=<a long random string>      # optional: protects every change
+#
+# Only one process can open the radar. Do not run this beside the systemd unit.
+services:
+  radarscope:
+    image: ghcr.io/monad-wireless/radarscope:${RADARSCOPE_TAG:-main}
+    build: .
+    restart: unless-stopped
+    ports:
+      - "${RADARSCOPE_BIND:-0.0.0.0}:8765:8765"
+    devices:
+      - "${RADARSCOPE_CLI_PORT:-/dev/ttyUSB0}:/dev/ttyUSB0"
+      - "${RADARSCOPE_DATA_PORT:-/dev/ttyUSB1}:/dev/ttyUSB1"
+    environment:
+      RADARSCOPE_TOKEN: "${RADARSCOPE_TOKEN:-}"
+    volumes:
+      - recordings:/data
+    stop_grace_period: 20s
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  recordings:

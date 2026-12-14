@@ -1,0 +1,44 @@
+[project]
+name = "radarscope"
+dynamic = ["version"]  # one source: src/radarscope/__init__.py
+description = "Realtime viewer, presence classifier and recorder for the TI IWR6843 out-of-box demo"
+readme = "README.md"
+license = { text = "GPL-2.0-only" }
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pyserial>=3.5",
+]
+
+[project.scripts]
+radarscope = "radarscope.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "httpx2", "ruff>=0.8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "src/radarscope/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/radarscope"]
+
+[tool.ruff]
+line-length = 140
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E701", "E702"]  # compact one-line statements in the numeric code are deliberate
+
+[tool.ruff.lint.per-file-ignores]
+"src/radarscope/reader.py" = ["UP"]  # runs on the radar host's own Python, whatever its version
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]

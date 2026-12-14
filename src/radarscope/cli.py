@@ -1,0 +1,136 @@
+"""Command line.
+
+    radarscope serve   [--config FILE] [--ssh HOST | --replay FILE] [--host H] [--port P]
+    radarscope record  --label L --seconds N [--note TEXT] [--profile NAME] [--config FILE] [--ssh HOST]
+    radarscope analyze FILE [--config FILE]      classify a recording offline, print JSON
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+from pathlib import Path
+
+from . import __version__
+from .analysis import analyze_recording
+from .config import Config, load_config
+from .engine import Engine
+from .profile import PACKAGED, Profile, load_profile, packaged_profiles
+from .recorder import Recorder
+from .sources import SensorSource
+
+
+def _config(args: argparse.Namespace) -> Config:
+    cfg = load_config(Path(args.config) if args.config else None)
+    if getattr(args, "ssh", None):
+        cfg.ssh_host = args.ssh
+    if getattr(args, "replay", None):
+        cfg.replay = args.replay
+    if getattr(args, "host", None):
+        cfg.host = args.host
+    if getattr(args, "port", None):
+        cfg.port = args.port
+    return cfg
+
+
+def _profiles(cfg: Config) -> tuple[dict[str, Profile], str]:
+    profiles = packaged_profiles()
+    if cfg.profile_path:
+        profiles["custom"] = load_profile(Path(cfg.profile_path))
+        return profiles, "custom"
+    return profiles, "presence_5hz"
+
+
+def _engine(cfg: Config, loop_source: bool = True, profile_name: str | None = None) -> Engine:
+    profiles, start = _profiles(cfg)
+    return Engine(
+        profiles,
+        lambda p: SensorSource(p, cfg.ssh_host, cfg.cli_port, cfg.data_port),
+        Recorder(Path(cfg.recording_dir)),
+        cfg.settings,
+        profile_name=profile_name or start,
+        replay=Path(cfg.replay) if cfg.replay else None,
+        loop_source=loop_source,
+    )
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from .server import create_app
+
+    cfg = _config(args)
+    uvicorn.run(create_app(_engine(cfg), cfg.token), host=cfg.host, port=cfg.port, log_level="info")
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    engine = _engine(cfg, loop_source=False, profile_name=args.profile)
+
+    async def go() -> dict:
+        task = asyncio.create_task(engine.run())
+        while not engine.status["up"]:
+            if task.done():
+                raise SystemExit(f"source failed: {engine.status['error']}")
+            await asyncio.sleep(0.1)
+        engine.start_recording(args.label, args.note)
+        await asyncio.sleep(args.seconds)
+        meta = engine.recorder.stop()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        return meta
+
+    meta = asyncio.run(go())
+    meta.pop("profile")
+    print(json.dumps(meta, indent=2))
+    return 0
+
+
+def cmd_analyze(args: argparse.Namespace) -> int:
+    cfg = _config(args)
+    profiles, _ = _profiles(cfg)
+    print(json.dumps(analyze_recording(Path(args.file), profiles, cfg.settings), indent=2))
+    return 0
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    ap = argparse.ArgumentParser(prog="radarscope", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"radarscope {__version__}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("serve", help="run the service and the app")
+    s.add_argument("--config")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--ssh", help="radar host, for example monad@monad-radar01.local")
+    g.add_argument("--replay", help="a recording to play first instead of the sensor")
+    s.add_argument("--host")
+    s.add_argument("--port", type=int)
+    s.set_defaults(fn=cmd_serve)
+
+    r = sub.add_parser("record", help="record the sensor for a fixed time, no app")
+    r.add_argument("--config")
+    r.add_argument("--ssh")
+    r.add_argument("--profile", choices=sorted(PACKAGED), default=None)
+    r.add_argument("--label", required=True)
+    r.add_argument("--note", default="")
+    r.add_argument("--seconds", type=float, required=True)
+    r.set_defaults(fn=cmd_record)
+
+    a = sub.add_parser("analyze", help="classify a recording offline")
+    a.add_argument("file")
+    a.add_argument("--config")
+    a.set_defaults(fn=cmd_analyze)
+
+    args = ap.parse_args()
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
