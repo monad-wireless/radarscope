@@ -62,6 +62,14 @@ A side effect is Doppler leakage in the demo's point list, which the pipeline fi
 
 **A replay never feeds the room model.** The room model describes the room the radar looks at now.
 
+**The room model is kept on disk, one file per profile.** It grows for as long as the radar runs, so a
+restart must not empty it. The two profiles detect with different thresholds, so their frame shares do not
+mix. A file made with another range geometry is ignored. The names people give to places live in their own
+file and survive a reset of the model.
+
+**Demo mode is a source, not a mode of the engine.** `DemoSource` loops a recording with the current time
+and a continuous frame number. The engine cannot tell it from the sensor, so every feature works in a demo.
+
 **A slow browser never blocks the radar.** Each WebSocket client has a queue of four messages. When it is
 full, the oldest message is dropped.
 

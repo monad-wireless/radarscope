@@ -39,6 +39,7 @@ class Config:
     cli_port: str = DEFAULT_CLI_PORT
     data_port: str = DEFAULT_DATA_PORT
     replay: str = ""
+    demo: str = ""  # a directory of recordings that stands in for the radar (CLI --demo)
     profile_path: str = ""
     host: str = "127.0.0.1"
     port: int = 8765

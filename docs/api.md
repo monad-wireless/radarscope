@@ -59,7 +59,7 @@ Stream status object:
 | `POST /api/live` | `{"profile": "presence_5hz"}` | Switch the sensor to that profile, or leave a replay. Takes about 3 s. | Unknown profile (404). A recording runs (409). |
 | `POST /api/record/start` | `{"label": "...", "note": "..."}` | Start a recording. Answer: `{"file": "..."}` | Not live, or a recording runs (409). Empty label (422). |
 | `POST /api/record/stop` | none | Stop it. Answer: the sidecar without the profile text. | No recording runs (409). |
-| `POST /api/room/reset` | none | Empty the room model. | – |
+| `POST /api/room/reset` | none | Empty the room model of the running profile. | – |
 
 ## Recordings
 
@@ -82,8 +82,18 @@ Stream status object:
 | `profile`, `frames`, `seconds` | What the model was built from |
 | `image.db` | Rows = range bins, columns = directions. Integer dB over the image median, 0 to 60. Null before the first frame. |
 | `image.ranges`, `image.sin` | Range in m per row, sine of the azimuth per column. x = range × sin, y = range × sqrt(1 − sin²). |
-| `reflectors[]` | `x`, `y`, `z` (m), `snr` (dB), `share` (of frames), `sd_x`, `sd_z` (m) |
+| `started_unix` | When this model started to collect |
+| `reflectors[]` | `x`, `y`, `z` (m), `range_m`, `az_deg`, `el_deg`, `sd_az`, `sd_el` (spread of the detections, degrees), `snr` (dB), `share` (of frames) |
+| `ceiling` | Null, or `height_m`, `low_m`, `high_m`, `snr`, `el_deg`, `reflectors` (count). A candidate, not a detection. |
 | `walked[]` | `[x, y, z, count]` per cell of `voxel_m` |
+| `dwell[]` | `[x, y, seconds]` per floor cell that held a still target for 10 s or more |
+| `annotations[]` | `id`, `label`, `x`, `y`, `z`, `created_unix`: the names people gave to places |
+
+| Request | Body | Effect |
+|---|---|---|
+| `POST /api/room/reset` | none | Empty the model of the running profile and remove its file. The names stay. |
+| `POST /api/room/annotations` | `{"label": "couch", "x": 0.2, "y": 2.3, "z": -0.4}` | Name a place. Answer: the stored item. |
+| `DELETE /api/room/annotations/{id}` | none | Remove a name. 404 when it does not exist. |
 
 ## WebSocket `/ws`
 
@@ -94,6 +104,7 @@ The server sends. The client sends nothing.
 ```json
 {"type": "hello", "grid": {"x0": -3.0, "y0": 0.0, "step": 0.1, "nx": 61, "ny": 51},
  "frame_rate_hz": 5.0, "range_bin_m": 0.0441,
+ "range_axis": {"first_m": 0.5291, "step_m": 0.0441, "n": 101},
  "settings": {"moving_points_min": 5, "micro_db": 18.0, "acf_min": 0.7, "window_s": 24.0,
               "quiet_s": 4.0, "r_min_m": 0.5, "r_max_m": 5.0, "point_speed_min": 0.4},
  "status": {"...": "stream status object"}}
@@ -107,10 +118,10 @@ The server sends. The client sends nothing.
 | `frame_number`, `lost_frames` | The radar's counter, and the gaps in it since the stream started |
 | `scene` | `empty`, `still_presence`, `still_breathing`, `moving` or `scan` |
 | `ready` | False in the first 12 s of a stream |
-| `targets[]` | `kind` (`moving` or `still`), `range_m`, `azimuth_deg`, `x`, `y`, `z` (null for still), `strength` (points per second, or dB), `breath_per_min`, `breath_quality` |
+| `targets[]` | `kind` (`moving` or `still`), `range_m`, `azimuth_deg`, `x`, `y`, `z` (null for still), `strength` (points per second, or dB), `breath_per_min`, `breath_quality`. Moving only: `z_lo`, `z_hi`, `width` (body extent, m), `trail` (`[x, y, z]` of the last 30 s, oldest first). Still only: `dwell_s`. |
 | `points[]` | `[x, y, z, speed, snr, moving]`. Coupling and leakage points are removed. |
-| `maps` | About once per second, else null. `activity` and `micro` (absent while a mover is present): rows = y, columns = x on `grid`, integer dB over the map median. |
-| `breath` | With `maps`, for the strongest still target: `wave` (unit peak), `dt`, `range_m`, `azimuth_deg`, `rate`, `quality`. Else null. |
+| `maps` | About once per second, else null. `activity` and `micro` (absent while a mover is present): rows = y, columns = x on `grid`, integer dB over the map median. `range_activity` and `range_micro` (absent with `micro`): one value per range bin of `range_axis`, the strongest direction. |
+| `breath` | With `maps`, for the still target whose motion repeats best: `wave` (unit peak), `dt`, `range_m`, `azimuth_deg`, `rate`, `quality`. Else null. |
 | `status` | Stream status object |
 
 **`status`**, when a stream ends: `{"type": "status", "status": {...}}`.

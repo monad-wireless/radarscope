@@ -79,6 +79,17 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 details { margin-top: 10px; } summary { cursor: pointer; color: var(--accent); }
 ul.plain { margin: 8px 0 0; padding-left: 18px; } ul.plain li { margin: 5px 0; }
 
+.span2 { grid-column: 1 / -1; order: 3; }
+label.inline { flex-direction: row; align-items: center; gap: 6px; }
+label.inline select { padding: 4px 8px; color: var(--ink); font-size: 13px; }
+label.check { flex-direction: row; align-items: center; gap: 5px; font-size: 13px; color: var(--ink); cursor: pointer; white-space: nowrap; }
+label.check input { accent-color: var(--accent); width: 15px; height: 15px; padding: 0; }
+.seg { margin-left: 0; }
+.row > h2 + .seg { margin-left: auto; }
+.layers { gap: 6px 16px; margin: 4px 0 8px; }
+.finding { margin: 10px 0; padding: 10px 14px; border-left: 3px solid var(--accent); background: var(--bg); border-radius: 0 8px 8px 0; }
+.finding:empty { display: none; }
+h2.sub { margin-top: 16px; }
 .sw { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
 .navfoot { margin-top: auto; padding: 8px 10px; font-size: 12px; }
 .row.end { justify-content: flex-end; margin-top: 14px; }

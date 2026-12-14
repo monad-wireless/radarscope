@@ -26,6 +26,9 @@ be in group `dialout`.
 | Container | A host with Docker and nothing else | `docker compose up -d` with a `.env` file (see `compose.yaml`) |
 | From a workstation over SSH | Development. The radar host needs only Python and pyserial. | `uv run radarscope serve --ssh monad@<host>` |
 
+Without a radar, `uv run radarscope serve --demo <directory of recordings>` loops the newest recording of
+each profile as if it were the sensor. Use it for demos and for work on the app. It keeps its own room model.
+
 Only one of them can run for one radar. The reader opens the ports exclusively, so a second one fails with
 a clear error in the log.
 
@@ -63,6 +66,10 @@ One TOML file, every key optional. `src/radarscope/config.py` lists all keys.
 | Monitor | Scrape `/metrics`. Alert on `radarscope_up == 0` for some minutes. |
 
 Recordings stay on the host. Nothing uploads them. A 5 frames/s recording needs about 44 kB per second.
+
+The service keeps its state in `<recording dir>/_state`: one `room-<profile>.npz` per profile (saved every
+60 s and at shutdown) and `annotations.json` (the names given to places). To start the room model again,
+use "Reset model" in the app. To move a radar to another room, reset both profiles and remove the names.
 
 ## Troubleshooting
 

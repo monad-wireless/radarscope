@@ -39,10 +39,32 @@
         </div>
       </div>
       <div class="grid2">
+        <div class="col">
         <div class="card">
-          <h2>3D scene</h2>
-          <p class="help">One dot is one point the radar detected in the last 2 seconds. <b class="c-moving">Orange</b> dots move at walking pace (at least 0.4 m/s toward or away from the radar). Grey dots are static. The black diamond is the radar; the grey frame is its field of view. Open markers are classified targets. Height is rough (58° resolution). Drag to rotate.</p>
+          <div class="row wrap">
+            <h2>3D scene</h2>
+            <div class="spacer"></div>
+            <label class="inline">Colour dots by
+              <select id="colormode">
+                <option value="state">moving or static</option>
+                <option value="height">height</option>
+                <option value="speed">speed</option>
+                <option value="snr">signal strength</option>
+              </select>
+            </label>
+            <label class="check"><input type="checkbox" id="showroom" checked> Room</label>
+            <div class="seg" data-cam="scene3d"><button data-eye="persp" class="on">3D</button><button data-eye="top">Top</button><button data-eye="radar">From radar</button><button data-eye="side">Side</button></div>
+          </div>
+          <p class="help" id="scenehelp"></p>
           <div id="scene3d" class="plot tall"></div>
+        </div>
+        <div class="card">
+          <div class="row"><h2>Range over time</h2>
+            <div class="seg" id="rgsel"><button data-rg="range_activity" class="on">Change</button><button data-rg="range_micro">Slow motion</button></div>
+          </div>
+          <p class="help" id="rghelp"></p>
+          <div id="radargram" class="plot mid"></div>
+        </div>
         </div>
         <div class="col">
           <div class="card">
@@ -55,8 +77,8 @@
             <div id="map" class="plot mid"></div>
           </div>
           <div class="card">
-            <h2 id="breathtitle">Chest motion</h2>
-            <p class="help">Slow motion (0.1 to 0.7 Hz) of the strongest still target, in arbitrary units. One full wave would be one breath. A rate shows only when the pattern repeats.</p>
+            <h2 id="breathtitle">Slow motion</h2>
+            <p class="help">Slow motion (0.1 to 0.7 Hz) of the still target whose motion repeats best, in arbitrary units. If it is a chest, one full wave is one breath. A rate shows only when the pattern repeats.</p>
             <div id="breath" class="plot low"></div>
           </div>
           <div class="card">
@@ -81,10 +103,34 @@
           <button id="roomscan"></button>
           <button id="roomreset" class="ghost">Reset model</button>
         </div>
-        <p class="help">The model grows while the radar runs. It has three layers. <b>Floor image</b>: static reflectivity by distance and direction, averaged over all frames; bright arcs are surfaces, sharp in distance (4.4 cm) and smeared sideways (15° beam). It has no height and is drawn at the radar's height. <b>Reflectors</b>: static points seen in at least 30 % of the frames, at their mean position. <b>Walked</b>: 0.2 m cells where a moving body was detected. Use the room-scan profile for more reflectors; walk the room in the presence profile to fill the walked layer.</p>
+        <p class="help">The model grows while the radar runs and it is kept when the service restarts. One fixed radar measures distance sharply (4.4 cm) and direction coarsely (15° sideways, 58° in height). So this is a map of <i>where things are in distance</i>, not a picture of their shape.</p>
         <div class="stats" id="roomstats"></div>
+        <div class="row wrap layers" id="roomlayers">
+          <label class="check"><input type="checkbox" data-layer="image" checked> Floor image</label>
+          <label class="check"><input type="checkbox" data-layer="reflectors" checked> Reflectors</label>
+          <label class="check"><input type="checkbox" data-layer="cells"> Resolution cells</label>
+          <label class="check"><input type="checkbox" data-layer="ceiling" checked> Ceiling candidate</label>
+          <label class="check"><input type="checkbox" data-layer="walked" checked> Walked</label>
+          <label class="check"><input type="checkbox" data-layer="dwell" checked> Where people stay</label>
+          <label class="check"><input type="checkbox" data-layer="names" checked> Names</label>
+          <div class="spacer"></div>
+          <div class="seg" data-cam="room3d"><button data-eye="persp" class="on">3D</button><button data-eye="top">Top</button><button data-eye="radar">From radar</button><button data-eye="side">Side</button></div>
+        </div>
         <div id="room3d" class="plot xtall"></div>
-        <p class="help">Limits: one fixed radar cannot resolve shapes. Left/right and up/down signs are not verified, angles are not calibrated, and nothing is checked against a tape measure.</p>
+        <div id="roomfind" class="finding"></div>
+        <details open><summary>What each layer is</summary>
+          <ul class="plain">
+            <li><b>Floor image.</b> Static reflectivity by distance and direction, averaged over all frames. A bright arc is a surface. It has no height information and is drawn at the radar's height.</li>
+            <li><b>Reflectors.</b> Static points seen in at least 30 % of the frames, at their mean position. Bigger = seen more often. Colour = signal strength. Click one to give it a name.</li>
+            <li><b>Resolution cells.</b> For each reflector, the arc the radar cannot tell apart: 15° sideways and 58° in height at that distance. The true object is somewhere on it.</li>
+            <li><b>Ceiling candidate.</b> A flat surface answers only where the beam meets it at a right angle. For a ceiling that is straight up, so its distance is its height above the radar. The plane is the strongest steady return that points steeply up. A lamp or a shelf above the radar would look the same.</li>
+            <li><b>Walked.</b> 0.2 m cells where a moving body was detected. Space that is free.</li>
+            <li><b>Where people stay.</b> Floor cells that held a still target for 10 s or more. Colour = total seconds.</li>
+          </ul>
+        </details>
+        <h2 class="sub">Named places</h2>
+        <div id="roomnames" class="tablewrap"></div>
+        <p class="help">Not verified: the left/right sign, the angle calibration, and every distance against a tape measure. Returns beyond the far wall can be double reflections.</p>
       </div>
     </section>
 
@@ -125,7 +171,7 @@
         <div class="card">
           <h2>What this instrument cannot do</h2>
           <ul class="plain">
-            <li>It did not detect breathing of a seated person at 2.3 m (103 s recording, 14 Dec 2026).</li>
+            <li>It cannot confirm breathing. A motion that repeats 21 to 23 times per minute showed about 1 m behind a seated person in 48 % of a 6 minute recording (14 Dec 2026). Nobody checked it against a breath count or a breath hold.</li>
             <li>Nobody measured its false-alarm rate in an empty room with the presence profile.</li>
             <li>It cannot tell two people apart at the same distance within about 15° of direction.</li>
             <li>It cannot resolve the shape of furniture: one fixed radar, 15° × 58° angular resolution.</li>
@@ -141,7 +187,7 @@
   <form method="dialog">
     <h2 id="dlgtitle"></h2>
     <p id="dlgtext"></p>
-    <input id="dlginput" type="password" autocomplete="off" hidden>
+    <input id="dlginput" type="text" autocomplete="off" maxlength="60" hidden>
     <div class="row end"><button value="cancel" class="ghost" type="submit">Cancel</button><button value="ok" id="dlgok" type="submit">OK</button></div>
   </form>
 </dialog>

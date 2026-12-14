@@ -13,8 +13,10 @@
     GET    /api/recordings/{name}/file     the raw records
     POST   /api/recordings/{name}/replay   play it through the pipeline, then return to the sensor
     DELETE /api/recordings/{name}          remove the recording and its sidecar
-    GET    /api/room                       the room model
-    POST   /api/room/reset
+    GET    /api/room                       the room model and the names given to places
+    POST   /api/room/reset                 empty the model of the running profile (names stay)
+    POST   /api/room/annotations           {"label": "...", "x": .., "y": .., "z": ..}: name a place
+    DELETE /api/room/annotations/{id}
     WS     /ws                             "hello" at each stream start, then one "frame" per radar frame
 
 When a token is configured, every POST and DELETE needs the header ``X-Radarscope-Token``.
@@ -53,6 +55,13 @@ class LiveRequest(BaseModel):
     profile: str
 
 
+class Annotation(BaseModel):
+    label: str = Field(min_length=1, max_length=40)
+    x: float = Field(ge=-20, le=20)
+    y: float = Field(ge=-20, le=20)
+    z: float = Field(ge=-20, le=20)
+
+
 def create_app(engine: Engine, token: str = "") -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -67,6 +76,8 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
                 pass
             if engine.recorder.active:
                 engine.recorder.stop()
+            if engine.status["mode"] == "live":
+                engine.save_room()
 
     def writer(x_radarscope_token: str = Header(default="")) -> None:
         if token and not secrets.compare_digest(x_radarscope_token.encode(), token.encode()):
@@ -228,12 +239,24 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
 
     @app.get("/api/room")
     async def room() -> dict:
-        return await asyncio.to_thread(engine.room.snapshot)
+        snap = await asyncio.to_thread(engine.room.snapshot)
+        snap["annotations"] = engine.annotations.items
+        return snap
 
     @app.post("/api/room/reset", dependencies=[Depends(writer)])
     async def room_reset() -> dict:
-        engine.room.reset()
+        engine.reset_room()  # the names people gave to places stay
         return {"frames": 0}
+
+    @app.post("/api/room/annotations", dependencies=[Depends(writer)])
+    async def annotate(body: Annotation) -> dict:
+        return engine.annotations.add(body.label, body.x, body.y, body.z)
+
+    @app.delete("/api/room/annotations/{item_id}", dependencies=[Depends(writer)])
+    async def unannotate(item_id: int) -> dict:
+        if not engine.annotations.remove(item_id):
+            raise HTTPException(404, "no such name")
+        return {"deleted": item_id}
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket) -> None:

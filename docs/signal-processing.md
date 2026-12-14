@@ -31,7 +31,10 @@ Measured: two static captures held exactly 6 such points in every frame. The fil
 A point with a speed of at least `point_speed_min` (0.4 m/s) at a range of at least `r_min_m` (0.5 m) is a
 moving point. Closer returns are coupling between the transmit and receive antennas. When the last second
 holds at least `moving_points_min` (5) moving points, the scene is `moving`. The target position is the
-median of those points, in 3D.
+median of those points, in 3D, smoothed with the last position. The points also give the body extent: the
+10th to 90th percentile in height and in width. The positions of the last `trail_s` (30 s) are the track.
+A jump of more than `track_jump_m` (1.2 m) starts a new track. There is one track: two walkers are not
+separated.
 
 Measured, in another profile (100 ms frames, firmware clutter removal on, CFAR 15 dB): a walking person
 gave a point beyond 0.5 m in 81 % of frames, a median of 16 moving points per frame. An empty room at CFAR
@@ -69,13 +72,26 @@ can show twice the true rate. The complex signal repeats with the true period.
 The threshold of 0.7: band-limited noise also repeats a little. In the test capture, cells without a
 target reached 0.49 to 0.67 at their 99th percentile.
 
-**Measured: breathing was not detected.** In the 103 s seated recording, the target cell moved 4 to 5.5 mm
-peak to peak, and the peak was 0.06 to 0.29. One earlier 36 s recording showed 20.1 cycles per minute at
-3.35 m, behind the person, with a peak of 0.78. It did not reproduce.
+A place that reports a rate keeps it while its peak stays at or above `acf_release` (0.55). Without this
+hold band the label flips each second when the peak sits near 0.7.
 
-Why this is hard here, by reasoning and not by measurement: one frame integrates about 3 ms, the body sways
-by more than the chest moves, and the cell holds the whole torso. A profile for vital signs uses a narrow
-beam and a frame rate of 20 per second or more.
+**Measured: a repeating motion, behind the strongest target.** Three recordings of the same seated person:
+
+| Recording | Strongest still target | Repeating motion |
+|---|---|---|
+| 36 s | about 2.3 m | 20.1 per minute at 3.35 m, peak 0.78 |
+| 103 s | 2.34 to 2.38 m, peak 0.06 to 0.29 | none reached 0.7 |
+| 362 s (1,808 frames, 0 lost) | 2.25 m, 35 dB, no rate in any of 350 updates | 21.0 to 22.6 per minute at 3.2 to 3.5 m (22 dB), in 61 % of 337 updates, peak 0.76 |
+
+In the 362 s recording, the rate in 30 s blocks moved between 20.6 and 22.7 per minute. A rate that
+drifts fits a breathing body better than a machine. The distance between the two targets, about 1 m, fits a
+person who leans back on a couch with the knees toward the radar and the chest farther away. Both points
+are reasoning. No breath count, no breath hold and no empty room back them, so the service reports "a
+repeating motion" and the app says that it is not confirmed as breathing. The trace and the text follow
+the target whose motion repeats best, because it was never the strongest one.
+
+Why the strongest target shows no rate, by reasoning and not by measurement: one frame integrates about
+3 ms, limbs move by more than a chest does, and one cell holds a large part of a body.
 
 ## The scene
 
@@ -93,11 +109,29 @@ beam and a frame rate of 20 per second or more.
 |---|---|---|
 | Image | The heatmap averaged over all frames since the reset (a static return gains 10 log10(N) dB over noise). Per range bin, a Capon beamformer on forward-backward smoothed sub-arrays of 5 antennas, 5 % diagonal loading. | Range by azimuth only. Drawn at the radar's height. |
 | Reflectors | Static points grouped by range bin and by angle cell (15° by 30°). A group seen in at least 30 % of the frames, and in at least 25 frames, is one reflector at the group's mean position. | Elevation errors of weak detections reach 2 m and more. |
+| Ceiling candidate | A flat surface returns only where the beam meets it at a right angle. For a ceiling that is straight up, so its range is its height above the radar. The candidate is the strongest reflector seen in at least 90 % of the frames that points at least 45° up. | A lamp or a shelf above the radar gives the same return. The reported angle saturates near 60°. |
 | Walked | Cells of 0.2 m that held at least 5 moving points. | Needs a person who walks. |
+| Dwell | Floor cells of 0.2 m that held a still target for 10 s or more, with the total seconds. | Inherits the unknown false-alarm rate of the still-target rule. |
+
+The model is kept on disk (`<recording dir>/_state/room-<profile>.npz`), one file per profile, because the
+profiles detect with different thresholds and their frame shares do not mix.
 
 Measured, 30 s static captures: cells of 10 cm seen in at least half of the frames were 2 at CFAR 15 dB, 12
 at 10 dB, 21 at 6 dB and 28 at 6 dB with a second azimuth peak from 20 %. The image and the points agree on
 direction within 3° at two strong returns.
+
+Measured, two independent room-scan captures (130 s and 258 s):
+
+- More time adds no reflectors: 54 after 30 s, 47 after 60 s, 48 after 130 s, 50 after 258 s.
+- The model repeats. All 26 reflectors seen in at least 90 % of the frames of one capture have a partner
+  within 0.15 m in the other (median distance 2.2 cm). Their detections spread 0.35° in azimuth and 0.65°
+  in elevation (median standard deviation). This is precision, not accuracy: the angles are not calibrated.
+- The ceiling candidate is 1.986 m above the radar in both (three returns between 1.94 and 2.03 m,
+  17.5 dB). The other reading of that return, a surface 2 m below the shelf the radar stands on, is not
+  possible, so this also supports "z positive is up". Not checked with a tape measure.
+- Three of 50 reflectors lie more than 2 m above or below the radar: elevation errors of weak detections.
+- Returns at 5.43 m and 7.32 m are close to twice the range of two strong reflectors. They are probably
+  double reflections. The model stops at 5 m.
 
 One fixed radar gives distance sharply (4.4 cm) and direction coarsely. The model shows where surfaces are
 in distance. It does not show shapes.

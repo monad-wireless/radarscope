@@ -1,6 +1,6 @@
 """Command line.
 
-    radarscope serve   [--config FILE] [--ssh HOST | --replay FILE] [--host H] [--port P]
+    radarscope serve   [--config FILE] [--ssh HOST | --replay FILE | --demo DIR] [--host H] [--port P]
     radarscope record  --label L --seconds N [--note TEXT] [--profile NAME] [--config FILE] [--ssh HOST]
     radarscope analyze FILE [--config FILE]      classify a recording offline, print JSON
 """
@@ -19,7 +19,7 @@ from .config import Config, load_config
 from .engine import Engine
 from .profile import PACKAGED, Profile, load_profile, packaged_profiles
 from .recorder import Recorder
-from .sources import SensorSource
+from .sources import DemoSource, SensorSource, Source
 
 
 def _config(args: argparse.Namespace) -> Config:
@@ -28,6 +28,8 @@ def _config(args: argparse.Namespace) -> Config:
         cfg.ssh_host = args.ssh
     if getattr(args, "replay", None):
         cfg.replay = args.replay
+    if getattr(args, "demo", None):
+        cfg.demo = args.demo
     if getattr(args, "host", None):
         cfg.host = args.host
     if getattr(args, "port", None):
@@ -43,16 +45,25 @@ def _profiles(cfg: Config) -> tuple[dict[str, Profile], str]:
     return profiles, "presence_5hz"
 
 
-def _engine(cfg: Config, loop_source: bool = True, profile_name: str | None = None) -> Engine:
+def _engine(cfg: Config, loop_source: bool = True, profile_name: str | None = None, keep_room: bool = False) -> Engine:
+    """``keep_room``: the service keeps its room models and place names in ``<recording dir>/_state``."""
     profiles, start = _profiles(cfg)
+
+    def sensor(p: Profile) -> Source:
+        if cfg.demo:  # a recording of the matching profile stands in for the radar
+            return DemoSource(Path(cfg.demo), next(n for n, q in profiles.items() if q is p))
+        return SensorSource(p, cfg.ssh_host, cfg.cli_port, cfg.data_port)
+
     return Engine(
         profiles,
-        lambda p: SensorSource(p, cfg.ssh_host, cfg.cli_port, cfg.data_port),
+        sensor,
         Recorder(Path(cfg.recording_dir)),
         cfg.settings,
         profile_name=profile_name or start,
         replay=Path(cfg.replay) if cfg.replay else None,
         loop_source=loop_source,
+        # a demo keeps its own room model, so it never mixes with the real room
+        state_dir=Path(cfg.recording_dir) / ("_state_demo" if cfg.demo else "_state") if keep_room else None,
     )
 
 
@@ -62,7 +73,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     from .server import create_app
 
     cfg = _config(args)
-    uvicorn.run(create_app(_engine(cfg), cfg.token), host=cfg.host, port=cfg.port, log_level="info")
+    uvicorn.run(create_app(_engine(cfg, keep_room=True), cfg.token), host=cfg.host, port=cfg.port, log_level="info")
     return 0
 
 
@@ -110,6 +121,7 @@ def main() -> int:
     g = s.add_mutually_exclusive_group()
     g.add_argument("--ssh", help="radar host, for example monad@monad-radar01.local")
     g.add_argument("--replay", help="a recording to play first instead of the sensor")
+    g.add_argument("--demo", metavar="DIR", help="no radar: loop the newest recording of each profile from DIR as if it were the sensor")
     s.add_argument("--host")
     s.add_argument("--port", type=int)
     s.set_defaults(fn=cmd_serve)

@@ -9,7 +9,7 @@ import pytest
 from conftest import make_packet, scene
 
 from radarscope.engine import Engine
-from radarscope.pipeline import Pipeline, Settings, acf_rate, moving_points
+from radarscope.pipeline import Pipeline, Settings, Target, acf_rate, moving_points
 from radarscope.profile import ProfileError, packaged_profiles, parse_profile
 from radarscope.protocol import PacketError, iter_records, parse_packet
 from radarscope.recorder import Recorder
@@ -233,6 +233,96 @@ def test_token_guards_changes_and_delete_removes_both_files(profile, tmp_path: P
         assert client.delete(f"/api/recordings/{gone.name}", headers=ok).status_code == 404
         assert client.post("/api/record/start", json={"label": ""}, headers=ok).status_code == 422
         assert keep.exists()
+
+
+def test_mover_gets_a_trail_and_a_body_and_a_still_target_gets_dwell(profile):
+    rng = np.random.default_rng(10)
+    frames = scene(profile, 140, 0.25, rng)
+    pipe = Pipeline(profile, Settings())
+    dwell = []
+    for i, z in enumerate(frames):
+        pts = None
+        if i >= 110:  # a walker crosses from x = -1 to x = +1 at y = 1.5 m
+            cx = -1.0 + 2.0 * (i - 110) / 30
+            pts = np.array([[cx, 1.5, zz, 0.81] for zz in (-0.6, -0.3, 0.0, 0.3, 0.6)], np.float32)
+        st = pipe.push(parse_packet(i * 0.2, make_packet(i, pts, z), 256))
+        if i < 110 and st.maps is not None and st.targets:
+            dwell.append(st.targets[0].dwell_s)
+        if st.maps is not None:
+            assert len(st.maps["range_activity"]) == len(pipe.ranges)
+    assert dwell == sorted(dwell) and dwell[-1] - dwell[0] == pytest.approx(len(dwell) - 1)  # one second per update
+    mover = st.targets[0]
+    assert mover.kind == "moving" and len(mover.trail) >= 10
+    assert mover.trail[0][0] < mover.trail[-1][0] and mover.trail[-1][0] == pytest.approx(mover.x)
+    assert mover.z_lo < -0.3 and mover.z_hi > 0.3 and mover.dwell_s is None
+    json.dumps(st.to_json())
+
+
+def test_room_model_survives_a_restart_and_finds_a_ceiling(profile, tmp_path: Path):
+    room = RoomModel(profile, Settings(), profile_name="presence_5hz")
+    up = np.array([[0.0, 0.35, 1.97, 0.0]], np.float32)  # 2.0 m away, 80 deg up
+    still = [Target("still", 2.0, 0.0, 0.0, 2.0, None, 30.0)]
+    static = np.full((256, 8), 100 + 0j)
+    for i in range(60):
+        room.add(parse_packet(i * 0.2, make_packet(i, up, static), 256), still)
+    snap = room.snapshot()
+    assert snap["ceiling"]["height_m"] == pytest.approx(2.0, abs=0.02)
+    assert snap["dwell"] == [[0.0, 2.0, 12]]
+    ref = snap["reflectors"][0]
+    assert ref["el_deg"] == pytest.approx(80, abs=1) and ref["range_m"] == pytest.approx(2.0, abs=0.01)
+
+    path = tmp_path / "room.npz"
+    room.save(path)
+    again = RoomModel(profile, Settings(), profile_name="presence_5hz")
+    assert again.load(path) and again.frames == 60
+    assert again.snapshot()["ceiling"] == snap["ceiling"] and again.snapshot()["dwell"] == snap["dwell"]
+    other = RoomModel(profile, Settings(r_max_m=4.0), profile_name="presence_5hz")
+    assert not other.load(path) and other.frames == 0  # another geometry: the file is ignored, not misread
+    path.write_bytes(b"not a model")
+    assert not again.load(path) and again.frames == 0
+
+
+def test_demo_source_loops_as_the_sensor_and_names_are_kept(profile, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from radarscope.server import create_app
+    from radarscope.sources import DemoSource, SourceError, demo_recording
+
+    rng = np.random.default_rng(11)
+    rec = Recorder(tmp_path)
+    path = rec.start("demo", "", "presence_5hz", profile.text, "test")
+    for i, z in enumerate(scene(profile, 6, None, rng)):
+        rec.write(100.0 + i * 0.01, make_packet(i, None, z), "empty", 0, None)
+    rec.stop()
+    assert demo_recording(tmp_path, "presence_5hz") == path
+    with pytest.raises(SourceError, match="room_scan"):
+        demo_recording(tmp_path, "room_scan")
+
+    async def numbers() -> list[int]:
+        out = []
+        async for t, pkt in DemoSource(tmp_path, "presence_5hz").records():
+            assert t > 1e9  # stamped now, not with the recording's time
+            out.append(parse_packet(t, pkt, 256).frame_number)
+            if len(out) == 14:
+                return out
+        return out
+
+    assert asyncio.run(numbers()) == list(range(1, 15))  # two loops and more, one unbroken count
+
+    engine = Engine(packaged_profiles(), _no_sensor, Recorder(tmp_path), replay=path, loop_source=False,
+                    replay_speed=0, state_dir=tmp_path / "_state")
+    with TestClient(create_app(engine)) as client:
+        made = client.post("/api/room/annotations", json={"label": "couch", "x": 0.2, "y": 2.3, "z": -0.4}).json()
+        assert client.get("/api/room").json()["annotations"] == [made]
+        assert client.post("/api/room/annotations", json={"label": "", "x": 0, "y": 0, "z": 0}).status_code == 422
+        assert client.post("/api/room/reset").json() == {"frames": 0}
+        assert client.get("/api/room").json()["annotations"] == [made]  # a reset keeps the names
+    fresh = Engine(packaged_profiles(), _no_sensor, Recorder(tmp_path), replay=path, loop_source=False,
+                   replay_speed=0, state_dir=tmp_path / "_state")
+    assert fresh.annotations.items == [made]
+    with TestClient(create_app(fresh)) as client:
+        assert client.delete(f"/api/room/annotations/{made['id']}").json() == {"deleted": made["id"]}
+        assert client.delete(f"/api/room/annotations/{made['id']}").status_code == 404
 
 
 def test_token_from_the_environment_wins(tmp_path: Path, monkeypatch):

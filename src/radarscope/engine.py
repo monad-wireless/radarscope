@@ -19,7 +19,7 @@ from .pipeline import Pipeline, Settings, State
 from .profile import CLASSIFYING, Profile
 from .protocol import PacketError, parse_packet
 from .recorder import Recorder
-from .room import RoomModel
+from .room import Annotations, RoomModel
 from .sources import ReplaySource, Source, SourceError
 
 log = logging.getLogger("radarscope.engine")
@@ -36,11 +36,14 @@ class Engine:
     retry_s: float = 5.0
     loop_source: bool = True  # False: return when the first stream ends (record, tests)
     replay_speed: float = 1.0
+    state_dir: Path | None = None  # where the room models and the annotations are kept; None: memory only
+    room_save_s: float = 60.0
 
     def __post_init__(self) -> None:
         self.live_profile = self.profile_name
         self.pipeline = Pipeline(self.profiles[self.profile_name], self.settings)
-        self.room = RoomModel(self.profiles[self.profile_name], self.settings, profile_name=self.profile_name)
+        self.room = self._open_room(self.profile_name)
+        self.annotations = Annotations(self.state_dir / "annotations.json" if self.state_dir else None)
         self.subscribers: set[asyncio.Queue[dict]] = set()
         self.status: dict = {"source": None, "mode": "replay" if self.replay else "live", "profile": self.profile_name,
                              "up": False, "error": None, "fps": 0.0, "bad_packets": 0, "replay_file": None}
@@ -48,6 +51,29 @@ class Engine:
         self.last: State | None = None
         self._switch = asyncio.Event()
         self._pending: tuple[str, object] | None = None
+
+    # -- room model on disk --------------------------------------------------------
+
+    def _room_path(self, name: str) -> Path | None:
+        return self.state_dir / f"room-{name}.npz" if self.state_dir else None
+
+    def _open_room(self, name: str) -> RoomModel:
+        room = RoomModel(self.profiles[name], self.settings, profile_name=name)
+        path = self._room_path(name)
+        if path is not None and room.load(path):
+            log.info("continued the room model %s (%d frames)", path.name, room.frames)
+        return room
+
+    def save_room(self) -> None:
+        path = self._room_path(self.room.profile_name)
+        if path is not None and self.room.frames:
+            self.room.save(path)
+
+    def reset_room(self) -> None:
+        self.room.reset()
+        path = self._room_path(self.room.profile_name)
+        if path is not None:
+            path.unlink(missing_ok=True)
 
     # -- control -------------------------------------------------------------------
 
@@ -77,6 +103,7 @@ class Engine:
             "grid": p.grid_meta,
             "frame_rate_hz": p.fs,
             "range_bin_m": p.profile.range_bin_m,
+            "range_axis": {"first_m": round(float(p.ranges[0]), 4), "step_m": p.profile.range_bin_m, "n": len(p.ranges)},
             "settings": {"moving_points_min": s.moving_points_min, "micro_db": s.micro_db, "acf_min": s.acf_min,
                          "window_s": s.window_s, "quiet_s": s.quiet_s, "r_min_m": s.r_min_m, "r_max_m": s.r_max_m,
                          "point_speed_min": s.point_speed_min},
@@ -118,7 +145,9 @@ class Engine:
             profile = self.profiles[name]
             self.pipeline = Pipeline(profile, self.settings, classify=name in CLASSIFYING)  # a new stream, a new window
             if mode == "live" and name != self.room.profile_name:
-                self.room = RoomModel(profile, self.settings, profile_name=name)  # other thresholds, other shares
+                self.save_room()
+                self.room = self._open_room(name)  # other thresholds, other shares: one model per profile
+            save_every = max(1, int(self.room_save_s * profile.frame_rate_hz))
             self.status.update(source=source.name, mode=mode, profile=name, up=False, error=None, fps=0.0,
                                replay_file=source.name.split(":", 1)[1] if mode == "replay" else None)
             self.last = None
@@ -136,7 +165,9 @@ class Engine:
                             continue
                         state = self.pipeline.push(frame)
                         if mode == "live":
-                            self.room.add(frame)
+                            self.room.add(frame, [t for t in state.targets if t.kind == "still"])
+                            if self.room.frames % save_every == 0:
+                                await asyncio.to_thread(self.save_room)
                         self.last = state
                         self.counters["frames"] += 1
                         self.status.update(up=True, error=None)
@@ -161,6 +192,8 @@ class Engine:
             if self.recorder.active:
                 log.warning("stream stopped during a recording; closing %s", self.recorder.path)
                 self.recorder.stop()
+            if mode == "live":
+                self.save_room()
             self._publish({"type": "status", "status": self.public_status()})
             if not self.loop_source:
                 return

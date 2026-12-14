@@ -13,7 +13,8 @@ evening of captures in one living room. Read "What it can and cannot do" before 
 uv sync
 uv run radarscope serve --ssh monad@monad-radar01.local    # radar on another host: needs only Python + pyserial there
 uv run radarscope serve --config deploy/radarscope.host.toml   # radar on this host
-uv run radarscope serve --replay recordings/<file>.bin     # no radar: play a recording
+uv run radarscope serve --replay recordings/<file>.bin     # no radar: play a recording once
+uv run radarscope serve --demo recordings                  # no radar: loop recordings as if they were the sensor
 ```
 
 Open `http://127.0.0.1:8765`. With Docker instead: `docker compose up -d` (see `compose.yaml`).
@@ -32,8 +33,8 @@ uv run python tests/smoke_image.py --image radarscope:test # after `docker build
 
 | View | What it shows | Actions |
 |---|---|---|
-| Live | Scene label with a plain sentence, a 5-minute timeline, the 3D point scene, a top-view map, the chest-motion trace, targets, a list of scene changes | Record (button or key R), switch the map |
-| Room | The room model in 3D: floor image, reflectors, walked cells | Start or stop the room-scan profile, reset the model |
+| Live | Scene label with a plain sentence, a 5-minute timeline, one 3D scene (dots, a moving person's body and 30 s path, still targets, the room underneath), a top-view map, range over time, the slow-motion trace, targets, a list of scene changes | Record (button or key R), camera presets, colour the dots by state, height, speed or signal, switch the maps |
+| Room | The room model in 3D: floor image, reflectors and their resolution cells, the ceiling candidate, walked cells, the places where people stay, named places | Layer switches, camera presets, click a reflector to name it, start or stop the room-scan profile, reset the model |
 | Recordings | Every recording with its note | Start, stop, summary, replay, download, delete |
 | System | Stream state, version, the running profile, the classifier rules, known limits | Switch the radar profile |
 
@@ -45,8 +46,9 @@ Measured on 2026-12-14, one room, one person:
 |---|---|
 | A person who walks | Detected by the demo in 81 % of frames (100 ms frames, firmware clutter removal on). Not measured in the service's own profile. |
 | A person who sits or stands still | Detected as a still target: 100 % of classified frames (seated, 2.3 m, 103 s) and 95 % (standing, 2.2 m, 75 s). |
-| Breathing | Not detected. The chest cell moves 4 to 5.5 mm, but no repeating pattern rises above the noise. |
-| The static room | 28 stable 10 cm cells in 30 s at CFAR 6 dB (2 at the default 15 dB). Sharp in distance (4.4 cm), coarse in direction (15° by 58°). |
+| Breathing | Not confirmed. The strongest still target (2.3 m) shows no repeating motion. A motion that repeats 21 to 23 times per minute shows about 1 m behind it, in 61 % of the updates of a 6 minute recording. That fits a person who leans back (knees near, chest farther). Nobody checked it against a breath count or a breath hold. |
+| The static room | About 50 steady reflectors at CFAR 6 dB, reached in 30 s; more time adds none. All 26 of the steadiest came back within 0.15 m in a second capture. Sharp in distance (4.4 cm), coarse in direction (15° by 58°). |
+| The ceiling | A candidate 1.99 m above the radar, the same in two captures. Not checked with a tape measure. |
 
 Not measured: an empty room in the presence profile (so the false-alarm rate of "still presence" is
 unknown), more than one person, any distance beyond 5 m. The left/right and up/down signs of the axes are

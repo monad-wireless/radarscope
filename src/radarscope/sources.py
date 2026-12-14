@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
+import struct
 import sys
+import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from importlib import resources
@@ -91,6 +94,47 @@ class SensorSource:
                 except TimeoutError:
                     proc.kill()
             pump.cancel()
+
+
+@dataclass
+class DemoSource:
+    """A recording played in an endless loop in place of the sensor: for demos and for work on the app.
+
+    The engine treats it as the live sensor (the room model grows, recording works), so every
+    packet gets the current time and a frame number that keeps counting across the loops.
+    """
+
+    directory: Path
+    profile_name: str
+
+    @property
+    def name(self) -> str:
+        return f"demo:{self.profile_name}"
+
+    async def records(self) -> AsyncIterator[tuple[float, bytes]]:
+        path = demo_recording(self.directory, self.profile_name)
+        recs = list(iter_records(path))
+        if len(recs) < 2:
+            raise SourceError(f"{path.name} holds fewer than 2 frames")
+        log.info("demo: looping %s (%d frames)", path.name, len(recs))
+        period = max(0.01, (recs[-1][0] - recs[0][0]) / (len(recs) - 1))
+        n = 0
+        while True:
+            for _, pkt in recs:
+                n += 1
+                out = bytearray(pkt)
+                struct.pack_into("<I", out, 20, n)  # frameNumber in the demo header
+                yield time.time(), bytes(out)
+                await asyncio.sleep(period)
+
+
+def demo_recording(directory: Path, profile_name: str) -> Path:
+    """The newest recording in ``directory`` whose sidecar names ``profile_name``."""
+    for p in sorted(directory.glob("*.bin"), reverse=True):
+        side = p.with_suffix(".json")
+        if side.exists() and json.loads(side.read_text()).get("profile_name", "presence_5hz") == profile_name:
+            return p
+    raise SourceError(f"demo: no recording made with the {profile_name} profile in {directory}")
 
 
 @dataclass

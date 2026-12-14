@@ -7,6 +7,43 @@ the tag otherwise.
 
 ## [Unreleased]
 
+### Added
+
+- **Tracks.** A moving person now has a smoothed path of the last 30 s, a body extent (height span and
+  width from the moving points) and one track that restarts after a jump of more than 1.2 m.
+- **Dwell.** A still target reports how long its place has held a still target without a break.
+- **Range over time.** Each map update carries the strongest direction per range bin. The app draws the
+  last 3 minutes as a picture: a walker is a slanted line, a still person a level line.
+- **Room model on disk.** One file per profile in `<recording dir>/_state`, saved every 60 s and at
+  shutdown, continued at start. A model made with another geometry is ignored, not misread.
+- **Room model layers.** The ceiling candidate (the strongest steady return that points at least 45° up),
+  the places where still targets stay, and for each reflector its mean angles and their spread.
+- **Named places.** `POST /api/room/annotations` and `DELETE /api/room/annotations/{id}`. A reset of the
+  room model keeps the names.
+- **Demo mode.** `radarscope serve --demo DIR` loops the newest recording of each profile as if it were the
+  sensor. It keeps its own room model in `_state_demo`.
+- **App.** One 3D scene with the room under the live people, camera presets (3D, top, from the radar,
+  side), dot colour by state, height, speed or signal, layer switches in the Room view, resolution cells,
+  click a reflector to name it, a confirmation before a room reset.
+
+### Changed
+
+- The slow-motion trace and the text of the Live view now follow the still target whose motion repeats
+  best, not the strongest one. In a 6 minute recording the repeating motion was never at the strongest
+  target.
+- A place that reports a rate keeps it down to a score of 0.55 (`acf_release`), so the scene label does
+  not flip at the 0.7 threshold.
+- The top view shows the change map while somebody walks, because no still-people map exists then.
+
+### Measured (2026-12-14, the same room)
+
+- A longer room scan does not add reflectors: 54 after 30 s, 50 after 258 s. All 26 steady reflectors
+  appeared again in an independent capture within 0.15 m (median 2.2 cm).
+- Ceiling candidate: 1.986 m above the radar in both captures. Not checked with a tape measure.
+- A motion that repeats 21.0 to 22.6 times per minute showed at 3.2 to 3.5 m, about 1 m behind the
+  strongest still target, in 61 % of that target's updates over 6 minutes. It fits the breathing of a
+  person who leans back. It is not confirmed.
+
 ## [0.1.0] - 2026-12-14
 
 First version. Built in one evening against one IWR6843LEVM in one living room. Every threshold is

@@ -61,11 +61,15 @@ class Settings:
     moving_points_min: int = 5  # moving points in the last second that make a mover
     micro_db: float = 18.0  # a still target: micro map cell this far over the map median
     acf_min: float = 0.7  # band-limited noise reached 0.67 (99th percentile) in the test capture
+    acf_release: float = 0.55  # a place that reports a rate keeps it down to this score (no flicker at the threshold)
     quiet_s: float = 4.0  # a still target is reported this long after the last mover
     max_targets: int = 3
     suppress_m: float = 0.5
     grid_x_m: float = 3.0
     grid_step_m: float = 0.1
+    trail_s: float = 30.0  # length of a mover's trail
+    trail_gap_s: float = 3.0  # a trail ends after this long without a mover
+    track_jump_m: float = 1.2  # a mover this far from the track starts a new track
 
 
 @dataclass
@@ -79,6 +83,13 @@ class Target:
     strength: float  # movers: points in the last second; still: dB over the micro-map median
     breath_per_min: float | None = None
     breath_quality: float | None = None
+    # movers: the body as the points show it. z_lo/z_hi and width are the 10th to 90th percentile
+    # of the moving points in the last second; trail is the smoothed path, oldest first.
+    z_lo: float | None = None
+    z_hi: float | None = None
+    width: float | None = None
+    trail: list[list[float]] | None = None
+    dwell_s: float | None = None  # still: seconds this place has held a still target without a break
 
 
 @dataclass
@@ -91,7 +102,7 @@ class State:
     targets: list[Target]
     points: list[list[float]]  # x, y, z, v, snr, moving(0|1); leakage points removed
     maps: dict | None = None  # present on map updates (about 1 per second)
-    breath: dict | None = None  # waveform of the strongest still target, on map updates
+    breath: dict | None = None  # on map updates: waveform of the still target whose motion repeats best
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -182,6 +193,9 @@ class Pipeline:
         self.scene = "empty"
         self.targets: list[Target] = []
         self._stills: list[Target] = []
+        self.trail: deque[tuple[float, float, float]] = deque(maxlen=int(s.trail_s * self.fs))
+        self._dwell: dict[tuple[int, int], float] = {}
+        self._repeating: set[tuple[int, int]] = set()
         # top-view grid: nearest (range, angle) cell for each (x, y) cell
         xs = np.arange(-s.grid_x_m, s.grid_x_m + 1e-9, s.grid_step_m)
         ys = np.arange(0.0, s.r_max_m + 1e-9, s.grid_step_m)
@@ -258,19 +272,44 @@ class Pipeline:
         movers: list[Target] = []
         if self.classify and len(mv) >= s.moving_points_min:
             x, y, zz = (float(v) for v in np.median(mv[:, :3], axis=0))
+            # one track: smooth toward the new median, or start again after a jump
+            if self.trail and np.hypot(x - self.trail[-1][0], y - self.trail[-1][1]) <= s.track_jump_m:
+                px, py, pz = self.trail[-1]
+                x, y, zz = 0.5 * (px + x), 0.5 * (py + y), 0.5 * (pz + zz)
+            else:
+                self.trail.clear()
+            self.trail.append((x, y, zz))
+            lo, hi = (float(v) for v in np.percentile(mv[:, 2], [10, 90]))
+            xl, xh = (float(v) for v in np.percentile(mv[:, 0], [10, 90]))
+            path = list(self.trail)[::-2][::-1]  # every second point, the newest always
             movers.append(Target("moving", round(float(np.hypot(x, y)), 2), round(float(np.degrees(np.arctan2(x, y))), 1),
-                                 round(x, 2), round(y, 2), round(zz, 2), float(len(mv))))
+                                 round(x, 2), round(y, 2), round(zz, 2), float(len(mv)),
+                                 z_lo=round(lo, 2), z_hi=round(hi, 2), width=round(xh - xl, 2),
+                                 trail=[[round(a, 2), round(b, 2), round(c, 2)] for a, b, c in path]))
             self.last_mover_n = self.n
+        elif self.trail and self.last_mover_n is not None and self.n - self.last_mover_n > s.trail_gap_s * self.fs:
+            self.trail.clear()
 
         quiet = self.n - self.last_mover_n if self.last_mover_n is not None else self.n
         ready = self.n >= self.min_frames
         maps = breath = None
         if self.n % self.every == 0 and consecutive:
-            maps = {"activity": self._grid(self._db_over_median(self.activity))}
+            act_db = self._db_over_median(self.activity)
+            # range_*: the strongest direction per range bin, for the range-over-time picture
+            maps = {"activity": self._grid(act_db),
+                    "range_activity": np.clip(np.round(act_db.max(axis=1)), 0, 60).astype(int).tolist()}
             self._stills = []
             if self.classify and ready and quiet >= max(self.min_frames, int(s.quiet_s * self.fs)):
                 self._stills, micro_db, breath = self._still_targets(min(quiet, self.W))
                 maps["micro"] = self._grid(micro_db)
+                maps["range_micro"] = np.clip(np.round(micro_db.max(axis=1)), 0, 60).astype(int).tolist()
+            # dwell: a place keeps its seconds only while a still target is there at every update
+            dwell: dict[tuple[int, int], float] = {}
+            for t in self._stills:
+                key = (int(round(t.range_m / 0.3)), int(round(t.azimuth_deg / 15)))
+                dwell[key] = self._dwell.get(key, 0.0) + self.every / self.fs
+                t.dwell_s = round(dwell[key], 1)
+            self._dwell = dwell
         if movers:
             self._stills = []
         stills = self._stills
@@ -299,15 +338,18 @@ class Pipeline:
         micro_db = self._db_over_median((np.abs(b) ** 2).sum(axis=0))
         out: list[Target] = []
         breath = None
+        repeating: set[tuple[int, int]] = set()
         for ri, ai, db in self._peaks(micro_db, s.micro_db):
             r, sin = float(self.ranges[ri]), float(self.sin_az[ai])
             t = Target("still", round(r, 2), round(float(self.az_deg[ai]), 1), round(r * sin, 2),
                        round(r * float(np.sqrt(max(0.0, 1 - sin * sin))), 2), None, round(db, 1))
             y = b[:, ri, ai]
             rate, qual = acf_rate(y, self.fs, s.rate_min_per_min, s.rate_max_per_min)
-            if rate is not None and qual >= s.acf_min:
+            key = (int(round(t.range_m / 0.3)), int(round(t.azimuth_deg / 15)))
+            if rate is not None and qual >= (s.acf_release if key in self._repeating else s.acf_min):
                 t.breath_per_min, t.breath_quality = round(rate, 1), round(qual, 2)
-            if breath is None:
+                repeating.add(key)
+            if breath is None or qual > breath["quality"]:  # show the target whose motion repeats best
                 breath = {
                     "wave": np.round(principal_axis(y), 3).tolist(),
                     "dt": 1 / self.fs,
@@ -317,4 +359,5 @@ class Pipeline:
                     "quality": round(qual, 2),
                 }
             out.append(t)
+        self._repeating = repeating
         return out, micro_db, breath
