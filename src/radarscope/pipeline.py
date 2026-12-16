@@ -79,6 +79,18 @@ class Settings:
     # rule, in 92 % at 30 deg and in 100 % at 35 deg. One recording, and the angle was chosen on it. 0 turns
     # the rule off. Cost: two still people in one direction count as one.
     still_echo_deg: float = 35.0
+    # A still target whose motion repeats like a machine is an object, not a person: the lengths of its cycles
+    # vary by at most regular_cv of their median and their heights by at most regular_amp_cv (both: 1.4826 x MAD
+    # over the median), over at least regular_min_cycles cycles. Measured 2026-12-16 in 60 s windows: an object at
+    # 1.98 m that switched every 3.97 s gave 0.006 to 0.023 and 0.01 to 0.05; the motion of one seated person
+    # (20 to 22 per minute) gave 0.02 to 0.11 and 0.05 to 0.6. One object, one person, the limits chosen on them.
+    # regular_cv = 0 turns the rule off.
+    regular_cv: float = 0.03
+    regular_amp_cv: float = 0.06
+    regular_min_cycles: int = 5
+    regular_window_s: float = 60.0  # the cycles are counted over this long (the still-target window holds too few)
+    regular_release: int = 10  # updates with uneven cycles that free a place marked as a machine
+    regular_hold_s: float = 120.0  # a mark without a new even-cycle verdict ends after this long
 
 
 @dataclass
@@ -104,6 +116,12 @@ class Target:
     echo: bool = False
     # still, not an echo: the repeat rate of an echo of this body, when the body's own return shows none
     echo_repeat_per_min: float | None = None
+    # still: the motion along the line of sight, from the angle of the cell's signal around its fitted circle
+    move_mm: float | None = None  # peak to peak in the breathing band
+    cycle_cv: float | None = None  # spread of the cycle lengths over their median
+    cycle_amp_cv: float | None = None  # spread of the cycle heights over their median
+    # still: True when the motion repeats like a machine (Settings.regular_cv). Shown, not counted as a person.
+    regular: bool = False
 
 
 @dataclass
@@ -192,6 +210,107 @@ def acf_rate(y: np.ndarray, fs: float, lo_per_min: float, hi_per_min: float) -> 
     return float(60.0 * fs / (lo + k + shift)), float(b)
 
 
+def fit_circle(y: np.ndarray) -> tuple[complex, float, float]:
+    """Least-squares circle through complex samples: (centre, radius, spread of the radius over the radius).
+
+    One range cell holds a static part and a part that moves: z = c + a exp(j 4 pi d / wavelength). The
+    samples lie on an arc around c. With c removed, the angle is the displacement d.
+    """
+    x, q = y.real.astype(float), y.imag.astype(float)
+    sol, *_ = np.linalg.lstsq(np.column_stack([x, q, np.ones_like(x)]), x * x + q * q, rcond=None)
+    cx, cy = sol[0] / 2, sol[1] / 2
+    rad = float(np.sqrt(max(sol[2] + cx * cx + cy * cy, 0.0)))
+    if rad <= 0:
+        return complex(cx, cy), 0.0, float("inf")
+    return complex(cx, cy), rad, float(np.std(np.abs(y - (cx + 1j * cy)) - rad) / rad)
+
+
+def displacement_mm(y: np.ndarray, wavelength_m: float) -> tuple[np.ndarray, float]:
+    """Displacement along the line of sight (mm, mean removed) of one cell's complex series, and the circle's spread."""
+    c, _rad, spread = fit_circle(y)
+    d = np.unwrap(np.angle(y - c)) * wavelength_m / (4 * np.pi) * 1e3
+    return d - d.mean(), spread
+
+
+def moving_part(x: np.ndarray) -> np.ndarray:
+    """One complex series from one range bin's antennas (T, A): the weights that keep the most moving power.
+
+    A fixed beam toward the target can sit on a null of the moving part. Measured 2026-12-16 on an object at
+    1.98 m: the beam at its reported direction lost the period in 4 of 7 one-minute windows (circle spread 0.4);
+    these weights kept it in 7 of 7. The static part stays in the series, as the circle fit needs it.
+    The weights do not know the direction: two movers at one range mix.
+    """
+    d = x - x.mean(axis=0)
+    _, vec = np.linalg.eigh(d.conj().T @ d)
+    return x @ vec[:, -1].conj()
+
+
+def _maxima(x: np.ndarray, distance: int) -> np.ndarray:
+    """Indices of the local maxima of ``x``, the highest first, none within ``distance`` of a higher one."""
+    k = np.flatnonzero((x[1:-1] > x[:-2]) & (x[1:-1] >= x[2:])) + 1
+    keep: list[int] = []
+    for i in k[np.argsort(x[k])[::-1]]:
+        if all(abs(int(i) - j) >= distance for j in keep):
+            keep.append(int(i))
+    return np.array(sorted(keep), int)
+
+
+def first_period_rate(x: np.ndarray, fs: float, lo_per_min: float, hi_per_min: float, rel: float = 0.8) -> tuple[float | None, float]:
+    """Rate (per minute) and height of the FIRST autocorrelation maximum that reaches ``rel`` of the highest.
+
+    A motion with period T has maxima of about equal height at T, 2T and 3T. The highest is often not the
+    first, and the rate then comes out as a half or a third (measured 2026-12-16: 7.0 and 10.5 per minute
+    reported for a motion of 21). The first maximum that is nearly as high is T.
+    """
+    x = x - x.mean()
+    n = len(x)
+    e = float(np.dot(x, x))
+    if e <= 0:
+        return None, 0.0
+    acf = np.fft.irfft(np.abs(np.fft.rfft(x, 2 * n)) ** 2)[:n] / e
+    lo = max(2, int(np.floor(fs * 60 / hi_per_min)))
+    hi = min(n // 2, int(np.ceil(fs * 60 / lo_per_min)))
+    if hi - lo < 2:
+        return None, 0.0
+    seg = acf[lo - 1 : hi + 2]
+    k = _maxima(seg, 1)
+    if not len(k):
+        return None, 0.0
+    i = int(k[np.argmax(seg[k] >= rel * seg[k].max())])
+    a, b, c = float(seg[i - 1]), float(seg[i]), float(seg[i + 1])
+    denom = a - 2 * b + c
+    lag = lo - 1 + i + (0.5 * (a - c) / denom if denom != 0 else 0.0)
+    return float(60.0 * fs / lag), float(b / (1 - lag / n))
+
+
+def cycle_spread(d: np.ndarray, fs: float, rate_per_min: float) -> tuple[float, float, int] | None:
+    """How even the cycles of a repeating displacement are: (cv of their lengths, cv of their heights, cycles).
+
+    Both are 1.4826 x the median absolute deviation over the median, so one odd cycle does not decide.
+    The cycle ends are located on the series interpolated 8 times, because one frame is a large part of a cycle.
+    """
+    f0 = rate_per_min / 60.0
+    x = bandpass(d, fs, 0.5 * f0, min(1.6 * f0, 0.45 * fs)).real
+    up = 8
+    xu = np.fft.irfft(np.fft.rfft(x), up * len(x)) * up
+    period = fs * up / f0
+    edge = int(0.5 * period)  # the band limit wraps around: the first and the last half cycle are not trusted
+    tops = _maxima(xu, int(0.6 * period))
+    dips = _maxima(-xu, int(0.6 * period))
+    tops = tops[(tops >= edge) & (tops < len(xu) - edge)]
+    dips = dips[(dips >= edge) & (dips < len(xu) - edge)]
+    if len(tops) < 3 or len(dips) < 2:
+        return None
+    lengths = np.diff(tops).astype(float)
+    heights = np.array([xu[t] - xu[dips[np.argmin(np.abs(dips - t))]] for t in tops])
+
+    def cv(v: np.ndarray) -> float:
+        med = float(np.median(v))
+        return float(1.4826 * np.median(np.abs(v - med)) / abs(med)) if med else float("inf")
+
+    return cv(lengths), cv(heights), len(lengths)
+
+
 def principal_axis(y: np.ndarray) -> np.ndarray:
     """Real projection of a complex series onto its axis of largest variance, unit peak."""
     y = y - y.mean()
@@ -228,7 +347,8 @@ class Pipeline:
         self.min_frames = int(round(s.min_window_s * self.fs))
         self.every = max(1, int(round(self.fs)))
         R = self.r1 - self.r0
-        self.buf = np.zeros((self.W, R, 8), np.complex64)
+        self.Wbuf = max(self.W, int(round(s.regular_window_s * self.fs)) if s.regular_cv > 0 else 0)
+        self.buf = np.zeros((self.Wbuf, R, 8), np.complex64)
         self.n = 0
         self.prev: np.ndarray | None = None
         self.prev_fno: int | None = None
@@ -242,6 +362,8 @@ class Pipeline:
         self.trail: deque[tuple[float, float, float]] = deque(maxlen=int(s.trail_s * self.fs))
         self._dwell: dict[tuple[int, int], float] = {}
         self._repeating: set[tuple[int, int]] = set()
+        # places marked as a machine: (verdicts against the mark, seconds since the last verdict for it)
+        self._regular: dict[tuple[int, int], tuple[int, float]] = {}
         # top-view grid: nearest (range, angle) cell for each (x, y) cell
         xs = np.arange(-s.grid_x_m, s.grid_x_m + 1e-9, s.grid_step_m)
         ys = np.arange(0.0, s.r_max_m + 1e-9, s.grid_step_m)
@@ -259,10 +381,10 @@ class Pipeline:
         return np.fft.fftshift(np.fft.fft(z, self.settings.n_angle, axis=-1), axes=-1)
 
     def _window(self, last: int | None = None) -> np.ndarray:
-        if self.n < self.W:
+        if self.n < self.Wbuf:
             w = self.buf[: self.n]
         else:
-            i = self.n % self.W
+            i = self.n % self.Wbuf
             w = np.concatenate([self.buf[i:], self.buf[:i]])
         return w if last is None else w[-last:]
 
@@ -307,7 +429,7 @@ class Pipeline:
                 p = np.abs(self._beamform(z - self.prev)) ** 2
                 self.activity = (s.activity_ema * p + (1 - s.activity_ema) * self.activity).astype(np.float32)
             self.prev = z
-            self.buf[self.n % self.W] = z
+            self.buf[self.n % self.Wbuf] = z
         self.prev_fno = frame.frame_number
         self.n += 1
 
@@ -360,10 +482,10 @@ class Pipeline:
             if self.classify and ready and quiet >= max(self.min_frames, int(s.quiet_s * self.fs)):
                 if self.defer_still:
                     # the engine computes it off the frame path (it takes tens of ms) and hands it back
-                    self.still_job = self._window(min(quiet, self.W)).copy()
+                    self.still_job = self._window(min(quiet, self.Wbuf)).copy()
                     result, self.still_result = self.still_result, None
                 else:
-                    result = self._still_from_window(self._window(min(quiet, self.W)))
+                    result = self._still_from_window(self._window(min(quiet, self.Wbuf)))
                 if result is not None:
                     self._stills, micro_db, breath = result
                     maps["micro"] = self._grid(micro_db)
@@ -383,8 +505,8 @@ class Pipeline:
             # places that held a still target stay as parked places, so that person does not vanish for the
             # 12 s the window needs. A track that starts there (the person walks away) removes the place.
             for t in self._stills:
-                if t.echo:
-                    continue  # an echo is not a place where a body is
+                if t.echo or t.regular:
+                    continue  # an echo or a machine is not a place where a body is
                 if all(np.hypot(t.x - p["x"], t.y - p["y"]) > 1.0 for p in self.parked):
                     self.parked.append({"x": t.x, "y": t.y, "since": frame.t_host, "id": 0})
             self._stills, self._last_stills, self.still_result = [], [], None  # a result from before the mover is stale
@@ -394,9 +516,9 @@ class Pipeline:
             scene = "scan"
         elif movers:
             scene = "moving"
-        elif any(t.breath_per_min is not None for t in stills):
+        elif any(t.breath_per_min is not None and not t.regular for t in stills):
             scene = "still_breathing"
-        elif stills:
+        elif any(not t.regular for t in stills):
             scene = "still_presence"
         else:
             scene = "empty"
@@ -421,7 +543,7 @@ class Pipeline:
         # A still target within 0.8 m of a track is that person, not one more. One beyond 50 deg is at the edge
         # of the antenna's view, where the 8-antenna beam is widest: shown, not counted.
         # An echo is a second return of a body that is already counted.
-        apart = [t for t in stills if not t.echo and abs(t.azimuth_deg) <= 50
+        apart = [t for t in stills if not t.echo and not t.regular and abs(t.azimuth_deg) <= 50
                  and all(np.hypot(t.x - k["x"], t.y - k["y"]) > 0.8 for k in real)]
         people = len(real) + len(apart) + len(self.parked) if self.classify else 0
         if movers and not real:
@@ -443,11 +565,16 @@ class Pipeline:
         Reads no state that ``push`` writes, so the engine can run it in a worker thread.
         """
         s = self.settings
+        zl, zw = zw, zw[-self.W :]  # the long window is for the cycle count only; everything else keeps window_s
         b = bandpass(self._beamform(zw - zw.mean(axis=0)), self.fs, s.band_lo_hz, s.band_hi_hz)  # (T, R, A)
         micro_db = self._db_over_median((np.abs(b) ** 2).sum(axis=0))
         out: list[Target] = []
         breath = None
         repeating: set[tuple[int, int]] = set()
+        # a mark ages with every update and ends regular_hold_s after the last even-cycle verdict, or at regular_release
+        step = self.every / self.fs
+        regular: dict[tuple[int, int], tuple[int, float]] = {
+            k: (m, age + step) for k, (m, age) in self._regular.items() if m < s.regular_release and age + step <= s.regular_hold_s}
         for ri, ai, db in self._peaks(micro_db, s.micro_db):
             r, sin = float(self.ranges[ri]), float(self.sin_az[ai])
             t = Target("still", round(r, 2), round(float(self.az_deg[ai]), 1), round(r * sin, 2),
@@ -455,9 +582,40 @@ class Pipeline:
             y = b[:, ri, ai]
             rate, qual = acf_rate(y, self.fs, s.rate_min_per_min, s.rate_max_per_min)
             key = (int(round(t.range_m / 0.3)), int(round(t.azimuth_deg / 15)))
-            if rate is not None and qual >= (s.acf_release if key in self._repeating else s.acf_min):
+            limit = s.acf_release if key in self._repeating else s.acf_min
+            # the same cell without the band limit: its angle around the fitted circle is the displacement
+            steer = np.exp(-2j * np.pi * np.arange(zw.shape[2]) * (ai - s.n_angle // 2) / s.n_angle)
+            disp, spread = displacement_mm(zw[:, ri, :] @ steer, self.profile.wavelength_m)
+            d_rate, d_qual = (None, 0.0)
+            if spread <= 0.5:
+                slow = bandpass(disp, self.fs, s.band_lo_hz, s.band_hi_hz).real
+                t.move_mm = round(float(np.ptp(slow)), 2)
+                d_rate, d_qual = first_period_rate(slow, self.fs, s.rate_min_per_min, s.rate_max_per_min)
+            if rate is not None and qual >= limit:
                 t.breath_per_min, t.breath_quality = round(rate, 1), round(qual, 2)
                 repeating.add(key)
+            elif d_rate is not None and d_qual >= limit:
+                # A body's own return often turns less than a full circle and shares its cell with static parts:
+                # the complex signal then shows no period, and its angle does.
+                t.breath_per_min, t.breath_quality = round(d_rate, 1), round(d_qual, 2)
+                repeating.add(key)
+            if s.regular_cv > 0:
+                long_d, long_spread = displacement_mm(moving_part(zl[:, ri, :]), self.profile.wavelength_m)
+                l_rate, l_qual = first_period_rate(bandpass(long_d, self.fs, s.band_lo_hz, s.band_hi_hz).real, self.fs,
+                                                   s.rate_min_per_min, s.rate_max_per_min)
+                usable = l_rate is not None and l_qual >= s.acf_release and long_spread <= 0.5
+                cyc = cycle_spread(long_d, self.fs, l_rate) if usable else None
+                verdict = None  # None: too few cycles to say
+                if cyc is not None and cyc[2] >= s.regular_min_cycles:
+                    t.cycle_cv, t.cycle_amp_cv = round(cyc[0], 3), round(cyc[1], 3)
+                    verdict = cyc[0] <= s.regular_cv and cyc[1] <= s.regular_amp_cv
+                # A place that was a machine stays one while nothing says otherwise: the window restarts at every
+                # mover, and a machine does not leave. regular_release verdicts against it in a row free the place.
+                if verdict:
+                    regular[key] = (0, 0.0)
+                elif key in regular and verdict is False:
+                    regular[key] = (regular[key][0] + 1, regular[key][1])
+                t.regular = key in regular and regular[key][0] < s.regular_release
             if breath is None or qual > breath["quality"]:  # show the target whose motion repeats best
                 breath = {
                     "wave": np.round(principal_axis(y), 3).tolist(),
@@ -469,5 +627,7 @@ class Pipeline:
                 }
             out.append(t)
         self._repeating = repeating
-        mark_echoes(out, s.still_echo_deg)
+        self._regular = regular
+        # an object that repeats like a machine is no body: a person behind it must not become its echo
+        mark_echoes([t for t in out if not t.regular], s.still_echo_deg)
         return out, micro_db, breath

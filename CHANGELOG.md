@@ -9,6 +9,17 @@ the tag otherwise.
 
 ### Added
 
+- **A machine is not a person.** A still target whose cycles are even (lengths within 3 %, heights within 6 %,
+  at least 5 cycles in 60 s) is marked `regular`: shown as a faint mark, not counted in `people`, not a stay,
+  not a parked place, and a person behind it is no longer its echo. Still targets also carry `move_mm`,
+  `cycle_cv` and `cycle_amp_cv`. Settings `regular_cv` (0 = off), `regular_amp_cv`, `regular_min_cycles`,
+  `regular_window_s`, `regular_release`, `regular_hold_s`. Measured by replay of 7 archive segments of
+  2026-12-16 (7,739 updates): an object at 1.98 m that switches every 3.97 s is marked in 965 of its 1,664
+  updates, other still targets in 101 of 14,352. One object, one person, limits chosen on them.
+- **A repeat rate from the angle.** When the complex signal of a still target shows no period, the rate comes
+  from the cell's angle around its fitted circle (`displacement_mm`, `first_period_rate`). The first
+  autocorrelation maximum is used, so a rate of 21 is not reported as 10.5 or 7.
+
 - **Room plan.** `radarscope scan` keeps a scan file with room-plan names (`Wall_0`, `Floor_Kitchen`,
   `sofa_rect_0`) as named parts: rooms with their floor area, furniture, doorways and windows. Nothing is
   merged or thinned. `GET /api/scene/plan`, `GET /api/scene/fusion` (the radar's reflectors, walked cells and

@@ -53,6 +53,31 @@ def test_the_journal_gives_old_events_back_from_its_files(tmp_path: Path):
     j.close()
 
 
+def test_numpy_numbers_from_the_radar_loop_do_not_reach_the_geometry(tmp_path: Path):
+    """The activity module hands over numpy numbers. On 2026-12-16 one printed as "np.float64(...)" into a walk's
+    geometry, the database could not parse it, and the sink stopped at that event."""
+    import numpy as np
+    import psycopg
+
+    from radarscope.pgsink import refused
+
+    ev = _events()[1]
+    ev["line"] = [[np.float64(x), np.float64(y), np.float64(t)] for x, y, t in ev["line"]]
+    ev["track"] = np.int64(3)
+    j = Journal(tmp_path)
+    kept = j.append([ev])[0]
+    assert type(kept["line"][0][0]) is float and type(kept["track"]) is int and j.recent[-1] == j.after(0)[0]
+    assert "np." not in statements(kept, "/radarscope/t", "f")[1][1]["trip"]
+    # and when a numpy number does come in (another caller), the literal is still a number
+    assert trip_literal(ev["line"], T0).startswith("SRID=900010;[POINT(100.0 200.0)@")
+    j.close()
+    # a row the database cannot take is skipped; a lost connection is tried again
+    assert refused(psycopg.errors.InternalError_("parse error - invalid geometry"))
+    assert refused(psycopg.DataError("x")) and refused(KeyError("at"))
+    assert not refused(psycopg.OperationalError("connection lost")) and not refused(psycopg.InterfaceError("closed"))
+    assert not refused(asyncio.CancelledError())
+
+
 class FakeDb:
     """Keeps the rows a real database would hold. ``fail`` connections fail first."""
 
@@ -148,6 +173,11 @@ def test_a_real_database_takes_the_journal_and_answers_in_sql(tmp_path: Path):
         # a walk that ends before it starts: the table's CHECK refuses it, and the sink must go on
         backward = {**_events()[1], "t": T0 + 75.0, "start": T0 + 80.0, "track": 5}
         j.append([*_events(), bad, backward])
+        # an event in memory whose walk holds a text where a number must be: no row can be built from it.
+        # The sink must keep the raw row and go on to the events after it.
+        j.recent.append({**_events()[1], "seq": 7, "t": T0 + 90.0, "start": T0 + 85.0, "track": 6,
+                         "line": [["not a number", 2.0, 0.0], [0.0, 1.0, 1.0]]})
+        j.sequence = 7
         sink = PgSink(j, "/radarscope/test", "floor-1", lambda: PgDb.connect(url))
         db = await PgDb.connect(url)
         assert await db.max_seq("/radarscope/test") == 0
@@ -159,12 +189,13 @@ def test_a_real_database_takes_the_journal_and_answers_in_sql(tmp_path: Path):
         return {"first": first, "again": again, "rejected": sink.rejected}
 
     out = asyncio.run(go())
-    assert out["first"] == 6 and out["again"] == 6 and out["rejected"] == 2  # the backward walk, refused in both pushes
+    # the backward walk and the walk with a text for a number: each refused in both pushes
+    assert out["first"] == 7 and out["again"] == 7 and out["rejected"] == 4
     with psycopg.connect(url) as conn:
         counts = conn.execute(
             "SELECT (SELECT count(*) FROM trajectory.radar_event), (SELECT count(*) FROM trajectory.radar_path), "
             "(SELECT count(*) FROM trajectory.radar_stay), (SELECT count(*) FROM trajectory.radar_event WHERE rejected)").fetchone()
-        assert counts == (6, 1, 1, 2)  # every entry is kept raw; the two bad walks have no typed row and say so
+        assert counts == (7, 1, 1, 3)  # every entry is kept raw; the three bad walks have no typed row and say so
         # MobilityDB reads the walk: its length in the floor frame (cm), its time, and where it was after 2 s
         length, seconds, mid = conn.execute(
             "SELECT length(trip), extract(epoch FROM duration(trip)), "

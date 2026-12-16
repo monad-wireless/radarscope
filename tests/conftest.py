@@ -34,14 +34,30 @@ def profile() -> Profile:
 
 
 def scene(profile: Profile, n_frames: int, breath_hz: float | None, rng: np.random.Generator,
-          breath_bin: int = 50, excursion_rad: float = 2.0) -> list[np.ndarray]:
-    """Azimuth heatmaps of a static room, with one breathing reflector on boresight if asked."""
+          breath_bin: int = 50, excursion_rad: float = 2.0, uneven: float = 0.08) -> list[np.ndarray]:
+    """Azimuth heatmaps of a static room, with one breathing reflector on boresight if asked.
+
+    ``uneven``: how much the length and the depth of each breath differ from the mean (standard deviation
+    over the mean). A body breathes unevenly; 0 gives a machine that repeats to the sample.
+    """
     static = (rng.normal(size=(profile.n_range_bins, 8)) + 1j * rng.normal(size=(profile.n_range_bins, 8))) * 200
     out = []
+    turn, depth = [], []  # per frame: the angle inside the breath, and that breath's depth
+    if breath_hz is not None:
+        pos, amp, step = 0.0, 1.0, 2 * np.pi * breath_hz * profile.frame_period_s
+        rate = 1.0
+        for _ in range(n_frames):
+            turn.append(pos)
+            depth.append(amp)
+            pos += step * rate
+            if pos >= 2 * np.pi:  # a new breath: its own length and depth
+                pos -= 2 * np.pi
+                rate = 1.0 / max(0.5, 1.0 + uneven * rng.normal())
+                amp = max(0.5, 1.0 + 2 * uneven * rng.normal())
     for i in range(n_frames):
         z = static + (rng.normal(size=static.shape) + 1j * rng.normal(size=static.shape)) * 3
         if breath_hz is not None:
-            phase = excursion_rad * np.sin(2 * np.pi * breath_hz * i * profile.frame_period_s)
+            phase = excursion_rad * depth[i] * np.sin(turn[i])
             z[breath_bin] += 400 * np.exp(1j * phase)  # same phase on all 8 antennas: azimuth 0
         out.append(z)
     return out

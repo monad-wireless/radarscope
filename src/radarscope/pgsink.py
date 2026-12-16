@@ -80,6 +80,7 @@ def trip_literal(line: list[list[float]], start: float) -> str | None:
     """
     inst, last = [], None
     for x, y, dt in line:
+        x, y, dt = float(x), float(y), float(dt)  # a numpy number prints as "np.float64(...)", which is not a coordinate
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(dt)):
             continue  # MobilityDB takes a NaN coordinate without an error: it must not get one
         t = round(start + dt, 3)
@@ -102,9 +103,26 @@ def _finite(value):  # noqa: ANN001, ANN202
 
 
 def _number(v: float) -> float:
+    v = float(v)
     if not math.isfinite(v):
         raise ValueError("a position that is not a number")
     return v
+
+
+def refused(exc: BaseException) -> bool:
+    """True when the database refused THIS row, so a retry of the same row fails again.
+
+    False for a lost or failed connection: then the whole push is tried again later. Every other database
+    error counts as a refusal (bad data, a broken constraint, a literal that does not parse): one event that
+    the database never takes must not hold back every event after it.
+    """
+    try:
+        import psycopg
+    except ImportError:  # pragma: no cover
+        return isinstance(exc, KeyError | TypeError | ValueError)
+    if isinstance(exc, psycopg.OperationalError | psycopg.InterfaceError):
+        return False
+    return isinstance(exc, psycopg.Error | KeyError | TypeError | ValueError)
 
 
 def event_statement(ev: dict, source: str, floor: str | None, rejected: bool = False) -> Statement:
@@ -171,8 +189,6 @@ class PgDb:
         return int((await cur.fetchone())[0])
 
     async def write(self, events: list[dict], source: str, floor: str | None) -> int:
-        import psycopg
-
         rejected = 0
         async with self.conn.transaction():
             for ev in events:
@@ -180,7 +196,9 @@ class PgDb:
                     async with self.conn.transaction():  # a savepoint: a refused row takes only its own event back
                         for sql, params in statements(ev, source, floor):
                             await self.conn.execute(sql, params)
-                except (psycopg.DataError, psycopg.IntegrityError, KeyError, TypeError, ValueError) as e:
+                except Exception as e:  # noqa: BLE001  sorted just below: a refusal is kept, anything else goes up
+                    if not refused(e):
+                        raise
                     rejected += 1
                     log.warning("the database refused journal entry %s (%s): %s", ev.get("seq"), ev.get("kind"), e)
                     await self.conn.execute(*event_statement(ev, source, floor, rejected=True))

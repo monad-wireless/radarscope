@@ -52,7 +52,10 @@ class Journal:
         out = []
         for ev in events:
             self.sequence += 1
-            ev = {"seq": self.sequence, **ev}
+            # Through JSON once, so the event in memory is the event a restart would read from the file: plain
+            # numbers and lists. The activity module hands over numpy numbers, and a follower that formats one
+            # gets "np.float64(1.2)" (2026-12-16: that stopped the database sink for every event after a restart).
+            ev = json.loads(json.dumps({"seq": self.sequence, **ev}, default=lambda o: o.item()))  # .item(): a numpy scalar
             self.counts[ev["kind"]] = self.counts.get(ev["kind"], 0) + 1
             self.recent.append(ev)
             out.append(ev)

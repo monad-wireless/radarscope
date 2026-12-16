@@ -425,6 +425,45 @@ def test_breathing_reflector_is_classified_with_its_rate(profile):
     json.dumps(last.to_json())  # the WebSocket sends exactly this; numpy scalars would raise
 
 
+def test_a_motion_that_repeats_like_a_machine_is_not_a_person(profile):
+    # the same reflector, every cycle the same to the sample: an object, shown and not counted
+    pipe, states = _run(profile, scene(profile, 320, 0.25, np.random.default_rng(1), uneven=0.0))
+    last = states[-1]
+    t = last.targets[0]
+    assert t.kind == "still" and t.regular
+    assert t.cycle_cv is not None and t.cycle_cv <= 0.03
+    assert last.people == 0 and last.scene == "empty"
+    # a body that breathes unevenly keeps its place as a person
+    _, states = _run(profile, scene(profile, 320, 0.25, np.random.default_rng(1)))
+    t = states[-1].targets[0]
+    assert not t.regular and states[-1].people == 1
+    assert t.move_mm == pytest.approx(2 * 2.0 * profile.wavelength_m / (4 * np.pi) * 1e3, rel=0.5)  # +-2 rad of angle
+    # the rule can be turned off
+    pipe = Pipeline(profile, Settings(regular_cv=0.0))
+    for i, z in enumerate(scene(profile, 320, 0.25, np.random.default_rng(1), uneven=0.0)):
+        st = pipe.push(parse_packet(i * 0.2, make_packet(i, None, z), 256))
+    assert not st.targets[0].regular and st.people == 1
+
+
+def test_first_period_rate_does_not_report_a_half_or_a_third():
+    from radarscope.pipeline import first_period_rate
+
+    fs = 8.0
+    t = np.arange(int(30 * fs)) / fs
+    x = np.sin(2 * np.pi * 0.35 * t) + 0.3 * np.sin(2 * np.pi * 0.7 * t)  # 21 per minute, a breath-like shape
+    rate, quality = first_period_rate(x, fs, 6, 40)
+    assert rate == pytest.approx(21.0, abs=0.5) and quality > 0.8
+
+
+def test_a_person_behind_a_machine_is_not_its_echo():
+    from radarscope.pipeline import mark_echoes
+
+    machine = Target("still", 1.98, -1.8, 0.0, 1.98, None, 20.0, regular=True)
+    person = Target("still", 2.65, 14.5, 0.6, 2.6, None, 26.0)
+    mark_echoes([t for t in (machine, person) if not t.regular], 35.0)
+    assert not person.echo
+
+
 def test_static_room_is_empty(profile):
     rng = np.random.default_rng(2)
     _, states = _run(profile, scene(profile, 150, None, rng))

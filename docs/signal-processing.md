@@ -195,6 +195,43 @@ the target whose motion repeats best, because it was never the strongest one.
 Why the strongest target shows no rate, by reasoning and not by measurement: one frame integrates about
 3 ms, limbs move by more than a chest does, and one cell holds a large part of a body.
 
+## Step 5: the angle of the cell, and machines
+
+One range cell holds a static part and a moving part: z = c + a·exp(j·4π·d/λ). The samples lie on an arc
+around c. `fit_circle` finds c, and the unwrapped angle around it is the displacement d in mm
+(`displacement_mm`, λ = 4.82 mm in `presence_8hz`: 1 mm turns the signal 2.6 rad).
+
+Two uses.
+
+1. **A rate where the complex signal shows none.** `first_period_rate` takes the first autocorrelation
+   maximum that reaches 80 % of the highest. A motion with period T has maxima at T, 2T and 3T, and the
+   highest is often not the first: the study of 2026-12-16 got 7.0 and 10.5 per minute for a motion of 21.
+2. **Machine or body** (`cycle_spread`, `Settings.regular_*`). The cycles of the last 60 s are cut one by one.
+   A target is `regular` when the lengths vary by at most 3 % and the heights by at most 6 % of their median
+   (1.4826 × MAD), over at least 5 cycles. A regular target is shown and is not a person. The antennas are
+   combined with the weights that keep the most moving power (`moving_part`), not with the beam toward the
+   target: that beam lost the period in 4 of 7 one-minute windows. A marked place keeps its mark for up to
+   120 s without a new verdict, and loses it after 10 verdicts against it.
+
+Measured on 2026-12-16 (7 archive segments, 2 h 10 min, 60 s windows, study
+`notebooks/studies/2026-12-16-radar-vital-signs/` of the monad-knowledge repository):
+
+| Motion | Rate per minute | Cycle lengths | Cycle heights | Shape of the IQ samples |
+|---|---|---|---|---|
+| Object at 1.98 m, near the boresight | 15.0 to 15.1 (period 3.97 s) | 0.6 to 2.3 % | 1 to 5 % | a line with two ends (minor/major axis 0.06 to 0.13) |
+| One seated person, returns at 2.3, 3.1, 3.6, 4.1, 4.7 and 4.9 m | 19.4 to 24.0 | 2.3 to 11 % | 5 to 61 % | arcs (0.2 to 0.9) |
+
+Replay of the same segments through the pipeline (7,739 updates): the object is marked in 965 of its 1,664
+updates with a rate near 15, other still targets in 101 of 14,352. The people estimate was 2 or more in 25.2 %
+of the updates without the rule and in 19.5 % with it. **Limits.** One object and one person, and the limits
+were chosen on them. The object is a MacBook (stated by its owner). Which part of it changes state was not measured. The number of people was not recorded, so the
+count is not checked against truth. Two movers at one range mix in the antenna weights.
+
+**Heart rate: not detectable in this profile.** In 3,088 body windows of 30 s the highest point of the
+phase-difference spectrum between 48 and 150 per minute was a multiple of the breathing rate in 38 %. In the
+rest it was spread over the band as evenly as in 1,544 windows of cells without a body. No reference sensor
+was used. Published heart rates from 60 GHz radar are from 20 frames/s or more and from 2 m or less.
+
 ## The scene
 
 | Scene | Condition | Priority |

@@ -165,8 +165,8 @@ class Activity:
 
         # still targets: stays
         for tg in state.targets:
-            if tg.kind != "still" or tg.echo:
-                continue  # an echo is a second return of a body that has its own stay
+            if tg.kind != "still" or tg.echo or tg.regular:
+                continue  # an echo is a second return of a body that has its own stay; a machine is no body
             w = self._where(tg.x, tg.y)
             key = w["piece"] or f"{w['room'] or 'radar'}:{round(w['xy'][0] * 2) / 2:.1f},{round(w['xy'][1] * 2) / 2:.1f}"
             stay = self.stays.get(key)

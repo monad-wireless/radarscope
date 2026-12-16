@@ -92,7 +92,8 @@ class Engine:
 
     def labels(self, state: State) -> dict:
         """The scene in one object: what a consumer that wants labels, not data, reads."""
-        stills = [t for t in state.targets if t.kind == "still" and not t.echo]  # a consumer of labels gets bodies, not echoes
+        # a consumer of labels gets bodies, not echoes and not machines
+        stills = [t for t in state.targets if t.kind == "still" and not t.echo and not t.regular]
         return {
             "t": state.t, "frame_number": state.frame_number, "config_id": self.pipeline.profile.config_id,
             "mode": self.status["mode"], "ready": state.ready, "scene": state.scene, "people": state.people,
@@ -100,7 +101,7 @@ class Engine:
             "parked": state.parked,
             "still": [{"x": t.x, "y": t.y, "range_m": t.range_m, "azimuth_deg": t.azimuth_deg, "strength_db": t.strength,
                        "dwell_s": t.dwell_s, "repeat_per_min": t.breath_per_min or t.echo_repeat_per_min,
-                       "repeat_score": t.breath_quality} for t in stills],
+                       "repeat_score": t.breath_quality, "move_mm": t.move_mm, "cycle_cv": t.cycle_cv} for t in stills],
             "quality": {"fps": self.status["fps"], "lost_frames": state.lost_frames, "bad_packets": self.status["bad_packets"],
                         "radar": state.radar, "service_latency": self.latency.summary()},
         }
@@ -237,7 +238,7 @@ class Engine:
                             job, self.pipeline.still_job = self.pipeline.still_job, None
                             still_task = asyncio.create_task(self._still(self.pipeline, job))
                         if mode == "live":
-                            self.room.add(frame, [t for t in state.targets if t.kind == "still" and not t.echo])
+                            self.room.add(frame, [t for t in state.targets if t.kind == "still" and not t.echo and not t.regular])
                             if self.room.frames % save_every == 0:
                                 await asyncio.to_thread(self.save_room)
                         self.last = state

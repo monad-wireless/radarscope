@@ -358,7 +358,7 @@ function drawLive() {
       if (S.layers.labels && !t.shadow) { const lab = label(`#${t.id} ${t.speed_ms < 0.25 ? "in place" : t.speed_ms.toFixed(1) + " m/s"}`, color); lab.position.set(t.x, t.y, hi + 0.25); P.bodies.add(lab); }
     }
     for (const t of m.targets || []) if (t.kind === "still") {
-      if (t.echo) { ring(t.x, t.y, 0.14, C.static, 0.5); continue; }  // a second return of a body: a faint mark, no person
+      if (t.echo || t.regular) { ring(t.x, t.y, 0.14, C.static, 0.5); continue; }  // a second return of a body, or a machine: a faint mark, no person
       const rate = t.breath_per_min || t.echo_repeat_per_min, color = rate ? C.still : C.presence, pl = place(...scan.toPlan(t.x, t.y));
       S.pulse.push({mesh: ring(t.x, t.y, 0.26, color), rate: rate || 0});
       const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, Math.max(0.01, -z), 8), new THREE.MeshBasicMaterial({color, transparent: true, opacity: 0.6, depthWrite: false}));
@@ -522,7 +522,7 @@ function drawPlan() {
   }
   for (const t of m.targets || []) if (t.kind === "still") {
     const v = at(t.x, t.y);
-    if (t.echo) { g.strokeStyle = C.static; g.lineWidth = 1; g.setLineDash([2, 2]); g.beginPath(); g.arc(v[0], v[1], 5, 0, 7); g.stroke(); g.setLineDash([]); continue; }
+    if (t.echo || t.regular) { g.strokeStyle = C.static; g.lineWidth = 1; g.setLineDash([2, 2]); g.beginPath(); g.arc(v[0], v[1], 5, 0, 7); g.stroke(); g.setLineDash([]); continue; }
     g.strokeStyle = t.breath_per_min || t.echo_repeat_per_min ? C.still : C.presence; g.lineWidth = 2.5; g.beginPath(); g.arc(v[0], v[1], 9, 0, 7); g.stroke();
   }
   for (const q of m.parked || []) { const v = at(q.x, q.y); g.setLineDash([3, 3]); g.strokeStyle = C.presence; g.lineWidth = 1.5; g.beginPath(); g.arc(v[0], v[1], 9, 0, 7); g.stroke(); g.setLineDash([]); }
@@ -619,7 +619,7 @@ function drawNow() {
   const m = S.last, el = $("twinnow"); if (!el || !m) return;
   const bits = [];
   for (const t of m.tracks || []) if (!t.shadow) bits.push(`<span class="chip" style="border-color:${trackColor(t.id)}">#${t.id} moves ${esc(placeText(place(...scan.toPlan(t.x, t.y))))}</span>`);
-  for (const t of m.targets || []) if (t.kind === "still" && !t.echo) {
+  for (const t of m.targets || []) if (t.kind === "still" && !t.echo && !t.regular) {
     const rate = t.breath_per_min || t.echo_repeat_per_min;
     bits.push(`<span class="chip" style="border-color:${rate ? C.still : C.presence}">still ${esc(placeText(place(...scan.toPlan(t.x, t.y))))}${rate ? " · repeats " + Math.round(rate) + "/min" : ""}</span>`);
   }
