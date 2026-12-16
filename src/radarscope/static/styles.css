@@ -123,7 +123,34 @@ canvas.canvas { width: 100%; display: block; border-radius: 6px; } canvas.canvas
 code { font: 12px ui-monospace, Menlo, monospace; background: var(--bg); padding: 1px 5px; border-radius: 4px; }
 a { color: var(--accent); }
 
+.small { font-size: 12.5px; }
+/* Live: the room. The stage is a card like any other and takes the page's theme. */
+.twingrid { display: grid; grid-template-columns: minmax(0, 1.75fr) minmax(280px, 1fr); gap: 14px; align-items: start; }
+.stagecard { display: flex; flex-direction: column; gap: 8px; }
+.twinstage { position: relative; height: 600px; border-radius: 8px; overflow: hidden; background: var(--bg); }
+.twinstage canvas { display: block; width: 100%; height: 100%; outline: none; }
+.twintip { position: absolute; z-index: 3; pointer-events: none; background: var(--card); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 6px 9px; font-size: 12px; max-width: 280px; box-shadow: 0 4px 14px rgba(0,0,0,.18); }
+canvas.twinplan { height: 420px; touch-action: none; cursor: crosshair; }
+#twinnow { margin: 0; flex-wrap: nowrap; overflow: hidden; min-width: 0; }
+#twinedit.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+details.pop { position: relative; margin: 0; }
+details.pop > summary { list-style: none; border: 1px solid var(--line); border-radius: 8px; padding: 3px 9px; font-size: 12.5px; font-weight: 600; color: var(--ink); }
+details.pop > summary::-webkit-details-marker { display: none; }
+.popbody { position: absolute; right: 0; top: calc(100% + 4px); z-index: 6; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.2); }
+.ctxmenu { position: fixed; z-index: 30; min-width: 210px; max-width: 300px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 4px; box-shadow: 0 8px 26px rgba(0,0,0,.28); display: flex; flex-direction: column; }
+.ctxmenu .ctxtitle { padding: 5px 9px 4px; font-size: 11.5px; color: var(--muted); }
+.ctxmenu button { background: transparent; color: var(--ink); text-align: left; font-weight: 500; padding: 5px 9px; border-radius: 5px; font-size: 13px; }
+.ctxmenu button:hover:not(:disabled) { background: var(--accent); color: var(--accent-ink); filter: none; }
+.ctxmenu button.danger { color: var(--danger); }
+.ctxmenu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; width: 100%; }
+.ctxmenu .ctxrow { display: flex; flex-wrap: wrap; gap: 3px; padding: 3px 6px; }
+.ctxmenu .ctxrow button { border: 1px solid var(--line); padding: 2px 7px; font-size: 12px; }
+.ctxmenu .ctxrow button.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+#activitylist td { padding: 4px 8px; } #activitylist.scrolly { max-height: 300px; }
+
 @media (max-width: 980px) {
+  .twingrid { grid-template-columns: minmax(0, 1fr); }
+  .twinstage { height: 380px; }
   .designer { grid-template-columns: minmax(0, 1fr); }
   :root { --nav: 0px; }
   #nav { inset: auto 0 0 0; width: auto; height: 56px; flex-direction: row; justify-content: space-around; padding: 4px; border-right: 0; border-top: 1px solid var(--line); }

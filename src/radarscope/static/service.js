@@ -1,5 +1,5 @@
 // radarscope: the Service view (ask for a configuration, watch the event stream) and the two
-// canvas panels of the Live view (tracks, speed over time). Canvas, not plotly: a frame draws in
+// canvas panels of the Signals view (tracks, speed over time). Canvas, not plotly: a frame draws in
 // well under a millisecond, so the picture never lags behind the radar.
 
 const $ = id => document.getElementById(id);
@@ -297,7 +297,7 @@ export function onRoute(view) {
   S.view = view;
   if (view === "service") loadService().catch(e => deps.toast(e.message, true));
   else { S.es?.close(); S.es = null; }
-  if (view === "live") requestAnimationFrame(() => { drawTracks(); drawWater(); });
+  if (view === "signals") requestAnimationFrame(() => { drawTracks(); drawWater(); });
 }
 
 export function onHello(m) {
@@ -312,12 +312,9 @@ export function onHello(m) {
 export function onFrame(m) {
   S.last = m;
   if (m.doppler) { S.water.push(m.doppler); if (S.water.length > S.waterMax) S.water.shift(); }
-  if (S.view !== "live" || document.hidden) return;
-  // Drawn at once, not in an animation frame: the two canvases take under a millisecond, and this way
-  // they never wait behind the 3D scene.
+  if (document.hidden) return;
   const t0 = performance.now();
-  drawTracks(); drawWater();
-  const p = $("people"); if (p) p.textContent = m.scene === "scan" ? "–" : m.people;
+  if (S.view === "signals") { drawTracks(); drawWater(); }  // two canvases, under a millisecond together
   requestAnimationFrame(() => {
     S.paintLag.push(performance.now() - t0); if (S.paintLag.length > 60) S.paintLag.shift();
     drawLatency(m);

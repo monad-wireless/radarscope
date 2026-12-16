@@ -233,6 +233,49 @@ that frame, and the app moves the mesh into the radar's frame.
 A scan point p is shown at (d · s, d · b, d_z), with d = p − position, b the boresight and s the sideways
 axis.
 
+### Room plan
+
+A scan file whose objects have room-plan names (`Wall_0`, `Floor_Kitchen`, `sofa_rect_0`: a RoomPlan
+export, for example from Polycam) is kept as named parts. `GET /api/scene` then has `structured: true`,
+`parts[]` (`name`, `kind` wall | door | floor | ceiling | furniture, `category`, `label`, `room`, `min`,
+`max`, `hidden`, `edited`) and `rooms[]` (`name`, `area_m2`, `floor_z`, `ceiling_z`). The mesh has `p`: the
+part index of each face. The Live view needs a room plan.
+
+| Request | Answer |
+|---|---|
+| `GET /api/scene/plan` | The floor plan in the plan's frame: `rooms[]` with `triangles` (6 numbers each), `parts[]` with `hull` (outline on the floor), `z`, `edit`, and for a wall `triangles` (its foot) and `openings[]` (`kind` doorway or window, `width_m`, `from`, `to`). `404` without a room plan |
+| `GET /api/scene/fusion` | The radar's room model on the plan at the stored pose. `reflectors[]`: `match` surface, edge or none, `part`, `point`, `range_gap_m`, `chance`. `surface_share` against `chance_share` (what a pose with no relation to the room scores). `floor.walked` and `floor.dwell`: shares `free`, `furniture`, `outside`, `by_room`, `by_part`. About one second of work: do not poll it |
+| `PUT /api/scene/parts/{name}` | Change one piece of furniture. Body, every field optional: `dx`, `dy` (m from the scanned place), `yaw_deg` (turn about its centre), `label`, `category`, `hidden`. Answer: the part. The stored scan is not changed: the edits are in `_state/scene-edits.json`. `404` for a part that is not furniture |
+| `DELETE /api/scene/parts/{name}` | Remove the edits of one piece |
+
+## Activity journal
+
+The service derives events from the frames of the live sensor and keeps them, one line of JSON per event,
+in `<recording dir>/_state/events/YYYY-MM-DD.jsonl` (UTC day). A replay writes nothing.
+
+| Kind | When | Fields beside `seq`, `t`, `kind` |
+|---|---|---|
+| `occupied` | The people estimate left zero | `people` |
+| `vacant` | The people estimate stayed at zero for 60 s (`t` is the start of that time) | – |
+| `room` | A track held another room of the plan for 8 frames | `track`, `room`, `came_from`, `xy` |
+| `path` | A track ended, and it was 0.5 m or longer | `track`, `start`, `duration_s`, `length_m`, `mean_speed_ms`, `rooms`, `came_from`, `to`, `height_vs_radar_m`, `line` (`[x, y, seconds]`), `pose` |
+| `stay_start` | A still target held one place for 10 s | `since`, `at`, `arrived_by` (the track that ended there) |
+| `stay_end` | That place had no still target for 20 s | `since`, `duration_s`, `at`, `arrived_by`, `arrived_height_vs_radar_m`, `repeat_per_min`, `repeat_share`, `strength_db`, `pose` |
+
+A place (`at`, `came_from`, `to`) is `room`, `piece`, `label`, `on` (on the piece, or within 0.45 m of it)
+and `xy` in the plan's frame. Without a room plan the names are null and `xy` is in the radar's frame.
+
+The events describe detections. A path can be an echo, and a stay can be an object that moves a little.
+No event says who a body is, and none is a posture or an activity class.
+
+| Request | Answer |
+|---|---|
+| `GET /api/activity?limit=100&since=<unix>&kinds=path,stay_end&lines=false` | `events` newest first (from memory: the newest 5000), `counts` since the service started, `write_errors`, `directory`. `lines=true` adds the `line` of each path |
+| `GET /api/activity/summary?hours=24` | `paths`, `path_length_m`, `stays[]` (`place`, `room`, `piece`, `stays`, `seconds`), `moves[]` (`move`, `count`), `open_stays[]` |
+
+The same events go out on the service API as CloudEvents of type `dev.radarscope.activity.v1`, and in a
+`frame` message of `/ws` as `activity` (without `line`) in the frame that caused them.
+
 ## WebSocket `/ws`
 
 The server sends. The client sends nothing.

@@ -26,7 +26,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-TYPES = ("config", "frame", "labels", "status")
+TYPES = ("config", "frame", "labels", "status", "activity")
 PREFIX = "dev.radarscope."
 
 

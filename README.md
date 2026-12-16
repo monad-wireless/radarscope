@@ -34,14 +34,14 @@ uv run python tests/smoke_image.py --image radarscope:test # after `docker build
 
 | View | What it shows | Actions |
 |---|---|---|
-| Live | Scene label with a plain sentence, a 5-minute timeline, one 3D scene (dots, a moving person's body and 30 s path, still targets, the room underneath), a top-view map, range over time, the slow-motion trace, targets, a list of scene changes | Record (button or key R), camera presets, colour the dots by state, height, speed or signal, switch the maps |
-| Room | The room model in 3D: floor image, reflectors and their resolution cells, the ceiling candidate, walked cells, the places where people stay, named places | Layer switches, camera presets, click a reflector to name it, start or stop the room-scan profile, reset the model |
+| Live | Scene label with a plain sentence, a 5-minute timeline, a people estimate. The room plan in 3D and as a floor plan with the radar's data on both: points, moving bodies, still targets, walks from the journal, stay cells. The activity list and the totals of the last 24 hours. It needs a room plan (`radarscope scan plan.glb`) | Record (button or key R), camera presets, layers. Right-click a piece of furniture, the floor or the radar for its tools: rename, re-class, turn, hide, put the radar here. Edit: drag the radar, its turn handle or a piece on the plan |
+| Signals | The plots of the radar's own frame: tracks map, speed over time, the still-people and change maps, range over time, the slow-motion trace, targets | Switch the maps |
 | Recordings | Every recording with its note | Start, stop, summary, replay, download, delete |
 | Service | The designer: say what you need (reach, speed step, frame rate, outputs) and see what the radar gives and where a frame's time goes. The live event stream as a client sees it | Apply a configuration, pick event types, copy client code |
-| System | Stream state, version, the running profile, the classifier rules, known limits | Switch the radar profile |
+| System | Stream state, version, the running profile, the classifier rules, known limits | Switch the radar profile, reset the room model |
 
-The Live view also has a tracks map (numbered bodies with speed and path), a speed-over-time picture, a
-people estimate and the age of the picture.
+The top bar shows the age of the picture. The activity journal (`docs/api.md`) is a file of JSON lines per
+day on the service host: walks with their line on the floor, and stays with their place and length.
 
 ## Radar as a service
 

@@ -11,7 +11,7 @@
 <nav id="nav" aria-label="Views">
   <div class="brand"><span class="logo" aria-hidden="true"></span>radarscope</div>
   <a href="#/live" data-view="live"><span class="ico">◉</span><span>Live</span></a>
-  <a href="#/room" data-view="room"><span class="ico">▦</span><span>Room</span></a>
+  <a href="#/signals" data-view="signals"><span class="ico">∿</span><span>Signals</span></a>
   <a href="#/recordings" data-view="recordings"><span class="ico">●</span><span>Recordings</span></a>
   <a href="#/service" data-view="service"><span class="ico">⇄</span><span>Service</span></a>
   <a href="#/system" data-view="system"><span class="ico">⚙</span><span>System</span></a>
@@ -41,12 +41,77 @@
           <div class="legend" id="timelinelegend"></div>
         </div>
       </div>
+      <div id="twinempty" class="card empty" hidden></div>
+      <div id="twinbody" class="twingrid" hidden>
+        <div class="card stagecard">
+          <div class="row wrap">
+            <div class="seg" id="twincam"><button data-eye="persp" class="on">3D</button><button data-eye="top">Top</button><button data-eye="radar">From radar</button><button data-eye="side">Side</button></div>
+            <div id="twinnow" class="chips"></div>
+            <div class="spacer"></div>
+            <details class="pop"><summary>Layers</summary>
+              <div id="twinlayers" class="popbody">
+                <label class="check" title="Detections of the last 1.5 s"><input type="checkbox" data-layer="points" checked> Points</label>
+                <label class="check" title="Moving bodies and still targets"><input type="checkbox" data-layer="tracks" checked> People</label>
+                <label class="check" title="The walks in the activity journal"><input type="checkbox" data-layer="paths" checked> Walks</label>
+                <label class="check" title="Floor cells that held a still target, from all the radar time in the room model"><input type="checkbox" data-layer="dwell" checked> Where people stay</label>
+                <label class="check" title="Floor cells where a moving body was detected"><input type="checkbox" data-layer="walked"> Walked cells</label>
+                <label class="check" title="Static reflectivity by distance and direction. A bright arc is a surface."><input type="checkbox" data-layer="image"> Radar image</label>
+                <label class="check" title="Steady static returns, each with the arc the object can be on"><input type="checkbox" data-layer="reflectors"> Reflectors</label>
+                <label class="check"><input type="checkbox" data-layer="labels" checked> Labels</label>
+                <label class="check"><input type="checkbox" data-layer="ceiling"> Ceiling</label>
+              </div>
+            </details>
+            <button id="twinedit" class="ghost small" title="Move the radar and the furniture on the plan">Edit</button>
+          </div>
+          <div id="twin3d" class="twinstage"><div id="twintip" class="twintip" hidden></div></div>
+          <div class="legend">
+            <span><i style="background:#D55E00"></i>moving</span><span><i style="background:#009E73"></i>still, motion repeats</span><span><i style="background:#0072B2"></i>still</span>
+            <span><i style="background:#7b61a8"></i>walk in the journal</span><span><i style="background:#dc503c"></i>stay cell</span><span><i style="background:#E69F00"></i>radar, 1 m arcs</span>
+            <span>Right-click a piece, the floor or the radar for its tools.</span>
+          </div>
+          <div id="twinpose" class="posebox" hidden>
+            <div class="row wrap">
+              <b>Radar</b>
+              <label class="inline">x <input type="number" step="0.05" data-pose="x"></label>
+              <label class="inline">y <input type="number" step="0.05" data-pose="y"></label>
+              <label class="inline">height <input type="number" step="0.05" data-pose="z"></label>
+              <label class="inline">turn ° <input type="number" step="1" data-pose="yaw_deg"></label>
+              <label class="check"><input type="checkbox" data-pose="mirror"> swap left and right</label>
+              <button id="twinsave" class="small" disabled>Save pose</button><button id="twinrevert" class="small ghost" disabled>Revert</button>
+            </div>
+            <div id="twinposenote" class="muted small"></div>
+            <div class="muted small">On the plan: drag the radar to move it, drag its white handle to turn it, drag a piece of furniture to move it.</div>
+          </div>
+          <details id="twincheck"><summary>Does the pose fit the radar data</summary>
+            <div id="twinuse"></div>
+            <div id="twinreflect" class="tablewrap"></div>
+          </details>
+        </div>
+        <div class="col">
+          <div class="card">
+            <canvas id="twinplan" class="canvas twinplan"></canvas>
+            <div id="twinxy" class="muted small">&nbsp;</div>
+          </div>
+          <div class="card">
+            <h2>Activity</h2>
+            <div id="activitylist" class="tablewrap scrolly"></div>
+          </div>
+          <div class="card">
+            <h2>Last 24 hours</h2>
+            <div id="activitysummary" class="tablewrap"><div class="empty">No walk or stay in the journal yet.</div></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SIGNALS --------------------------------------------------------------->
+    <section id="view-signals" class="view" hidden>
       <div class="grid2 even">
         <div class="card">
           <h2>Tracks</h2>
-          <p class="help">Top view, the radar at the bottom. A filled dot is a moving body with its number, its speed, its path of the last 30 s and a line that shows where it goes in the next second. A ring is a still target. A dashed ring is a place where somebody stopped. A faint dot marked "echo" is a second path of the same body and is not counted.</p>
+          <p class="help">Top view in the radar's own frame, the radar at the bottom. A filled dot is a moving body, a ring is a still target, a dashed ring is a place where somebody stopped. A faint dot is an echo and is not counted.</p>
           <canvas id="trackmap" class="canvas mid"></canvas>
-          <div id="trackxy" class="muted small">Move the mouse over the map to read a position.</div>
+          <div id="trackxy" class="muted small">&nbsp;</div>
         </div>
         <div class="card">
           <h2>Speed over time</h2>
@@ -54,26 +119,15 @@
           <canvas id="water" class="canvas mid"></canvas>
         </div>
       </div>
-      <div class="grid2">
-        <div class="col">
+      <div class="grid2 even">
         <div class="card">
-          <div class="row wrap">
-            <h2>3D scene</h2>
-            <div class="spacer"></div>
-            <label class="inline">Colour dots by
-              <select id="colormode">
-                <option value="state">moving or static</option>
-                <option value="height">height</option>
-                <option value="speed">speed</option>
-                <option value="snr">signal strength</option>
-              </select>
-            </label>
-            <label class="check"><input type="checkbox" id="showroom" checked> Room</label>
-            <label class="check" id="showscanbox" hidden><input type="checkbox" id="showscan" checked> Scan</label>
-            <div class="seg" data-cam="scene3d"><button data-eye="persp" class="on">3D</button><button data-eye="top">Top</button><button data-eye="radar">From radar</button><button data-eye="side">Side</button></div>
+          <div class="row"><h2>Top view</h2>
+            <div class="seg" id="mapsel" role="tablist">
+              <button data-map="micro" class="on">Still people</button><button data-map="activity">Change now</button>
+            </div>
           </div>
-          <p class="help" id="scenehelp"></p>
-          <div id="scene3d" class="plot tall"></div>
+          <p class="help" id="maphelp"></p>
+          <div id="map" class="plot mid"></div>
         </div>
         <div class="card">
           <div class="row"><h2>Range over time</h2>
@@ -82,93 +136,17 @@
           <p class="help" id="rghelp"></p>
           <div id="radargram" class="plot mid"></div>
         </div>
-        </div>
-        <div class="col">
-          <div class="card">
-            <div class="row"><h2>Top view</h2>
-              <div class="seg" id="mapsel" role="tablist">
-                <button data-map="micro" class="on">Still people</button><button data-map="activity">Change now</button>
-              </div>
-            </div>
-            <p class="help" id="maphelp"></p>
-            <div id="map" class="plot mid"></div>
-          </div>
-          <div class="card">
-            <h2 id="breathtitle">Slow motion</h2>
-            <p class="help">Slow motion (0.1 to 0.7 Hz) of the still target whose motion repeats best, in arbitrary units. If it is a chest, one full wave is one breath. A rate shows only when the pattern repeats.</p>
-            <div id="breath" class="plot low"></div>
-          </div>
-          <div class="card">
-            <h2>Targets</h2>
-            <div id="targets" class="tablewrap"></div>
-          </div>
-          <div class="card">
-            <h2>What happened</h2>
-            <p class="help">Each change of the scene since you opened this page, newest first.</p>
-            <div id="events" class="tablewrap"></div>
-          </div>
-        </div>
       </div>
-    </section>
-
-    <!-- ROOM ------------------------------------------------------------------>
-    <section id="view-room" class="view" hidden>
-      <div class="card">
-        <div class="row">
-          <h2>Room model</h2>
-          <div class="spacer"></div>
-          <button id="roomscan"></button>
-          <button id="roomreset" class="ghost">Reset model</button>
+      <div class="grid2 even">
+        <div class="card">
+          <h2 id="breathtitle">Slow motion</h2>
+          <p class="help">Slow motion (0.1 to 0.7 Hz) of the still target whose motion repeats best, in arbitrary units. If it is a chest, one full wave is one breath.</p>
+          <div id="breath" class="plot low"></div>
         </div>
-        <p class="help">The model grows while the radar runs and it is kept when the service restarts. One fixed radar measures distance sharply (4.4 cm) and direction coarsely (15° sideways, 58° in height). So this is a map of <i>where things are in distance</i>, not a picture of their shape.</p>
-        <div class="stats" id="roomstats"></div>
-        <div class="row wrap layers" id="roomlayers">
-          <label class="check scanonly" hidden><input type="checkbox" data-layer="scan" checked> Room scan</label>
-          <label class="check scanonly" hidden><input type="checkbox" data-layer="scanceiling"> its ceiling</label>
-          <label class="check scanonly" hidden><input type="checkbox" data-layer="scanback"> the wall behind the radar</label>
-          <label class="check"><input type="checkbox" data-layer="image" checked> Floor image</label>
-          <label class="check"><input type="checkbox" data-layer="reflectors" checked> Reflectors</label>
-          <label class="check"><input type="checkbox" data-layer="cells"> Resolution cells</label>
-          <label class="check"><input type="checkbox" data-layer="ceiling" checked> Ceiling candidate</label>
-          <label class="check"><input type="checkbox" data-layer="walked" checked> Walked</label>
-          <label class="check"><input type="checkbox" data-layer="dwell" checked> Where people stay</label>
-          <label class="check"><input type="checkbox" data-layer="names" checked> Names</label>
-          <div class="spacer"></div>
-          <div class="seg" data-cam="room3d"><button data-eye="persp" class="on">3D</button><button data-eye="top">Top</button><button data-eye="radar">From radar</button><button data-eye="side">Side</button></div>
+        <div class="card">
+          <h2>Targets</h2>
+          <div id="targets" class="tablewrap"></div>
         </div>
-        <div id="room3d" class="plot xtall"></div>
-        <div id="picked" class="posebox" hidden>
-          <div class="row wrap"><span id="pickedtext"></span><div class="spacer"></div>
-            <button id="pickcopy" class="small ghost">Copy</button><button id="pickname" class="small ghost">Name it</button>
-            <button id="pickradar" class="small ghost" title="Move the radar of the pose to this point of the scan">The radar is here</button></div>
-        </div>
-        <div id="scanpose" class="scanonly posebox" hidden>
-          <div class="row wrap">
-            <b>Radar in the scan</b>
-            <label class="inline">x <input type="number" step="0.05" data-pose="x"></label>
-            <label class="inline">y <input type="number" step="0.05" data-pose="y"></label>
-            <label class="inline">height <input type="number" step="0.05" data-pose="z"></label>
-            <label class="inline">turn ° <input type="number" step="1" data-pose="yaw_deg"></label>
-            <label class="check"><input type="checkbox" data-pose="mirror"> swap left and right</label>
-            <button id="posesave" class="small" disabled>Save pose</button>
-            <span id="poseinfo" class="muted"></span>
-          </div>
-          <p class="help">The scan is the picture of the room. The radar data is drawn in it at this pose (metres, in the scan's own axes). Move the radar until the steady reflectors lie on walls and furniture: distance is the sharp quantity (4.4 cm), direction is coarse. The picture moves as you type. An automatic fit was tried and was not decisive, so the pose is set by hand.</p>
-        </div>
-        <div id="roomfind" class="finding"></div>
-        <details open><summary>What each layer is</summary>
-          <ul class="plain">
-            <li><b>Floor image.</b> Static reflectivity by distance and direction, averaged over all frames. A bright arc is a surface. It has no height information and is drawn at the radar's height.</li>
-            <li><b>Reflectors.</b> Static points seen in at least 30 % of the frames, at their mean position. Bigger = seen more often. Colour = signal strength. Click one to give it a name.</li>
-            <li><b>Resolution cells.</b> For each reflector, the arc the radar cannot tell apart: 15° sideways and 58° in height at that distance. The true object is somewhere on it.</li>
-            <li><b>Ceiling candidate.</b> A flat surface answers only where the beam meets it at a right angle. For a ceiling that is straight up, so its distance is its height above the radar. The plane is the strongest steady return that points steeply up. A lamp or a shelf above the radar would look the same.</li>
-            <li><b>Walked.</b> 0.2 m cells where a moving body was detected. Space that is free.</li>
-            <li><b>Where people stay.</b> Floor cells that held a still target for 10 s or more. Colour = total seconds.</li>
-          </ul>
-        </details>
-        <h2 class="sub">Named places</h2>
-        <div id="roomnames" class="tablewrap"></div>
-        <p class="help">Not verified: the left/right sign, the angle calibration, and every distance against a tape measure. Returns beyond the far wall can be double reflections.</p>
       </div>
     </section>
 
@@ -240,7 +218,8 @@
     <!-- SYSTEM ---------------------------------------------------------------->
     <section id="view-system" class="view" hidden>
       <div class="grid2 even">
-        <div class="card"><h2>Stream</h2><div id="sysstream" class="tablewrap"></div></div>
+        <div class="card"><h2>Stream</h2><div id="sysstream" class="tablewrap"></div>
+          <div class="row end"><button id="roomreset" class="ghost small" title="Remove what the radar collected about the room in this profile: walked cells, stay cells, reflectors">Reset the room model</button></div></div>
         <div class="card">
           <h2>Radar profile</h2>
           <p class="help">The profile is the list of commands sent to the radar. Switching it restarts the sensor (about 3 seconds).</p>
@@ -259,6 +238,7 @@
             <li>Nobody measured its false-alarm rate in an empty room with the presence profile.</li>
             <li>It cannot tell two people apart at the same distance within about 15° of direction.</li>
             <li>It cannot resolve the shape of furniture: one fixed radar, 15° × 58° angular resolution.</li>
+            <li>The activity journal lists detections. It does not know who a body is, and it gives no posture and no activity class.</li>
             <li id="authnote">Anyone who reaches this port can view the stream. Without an access token in the service config, anyone can also record, replay and delete.</li>
           </ul>
         </div>
@@ -267,6 +247,7 @@
   </main>
 </div>
 <div id="toasts" aria-live="polite"></div>
+<div id="ctx" class="ctxmenu" hidden></div>
 <dialog id="dlg">
   <form method="dialog">
     <h2 id="dlgtitle"></h2>
@@ -275,6 +256,7 @@
     <div class="row end"><button value="cancel" class="ghost" type="submit">Cancel</button><button value="ok" id="dlgok" type="submit">OK</button></div>
   </form>
 </dialog>
+<script type="importmap">{"imports": {"three": "/static/vendor/three.module.min.js"}}</script>
 <script src="/static/vendor/plotly.min.js"></script>
 <script type="module" src="/static/app.js"></script>
 </body>

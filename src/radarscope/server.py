@@ -28,6 +28,7 @@ Reading stays open: the stream holds no credentials, and a viewer must work on a
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import secrets
 from collections.abc import AsyncIterator
@@ -82,6 +83,18 @@ class PoseModel(BaseModel):
     mirror: bool = Field(False, description="True when the radar's +x axis points to the left of its boresight.")
 
 
+class PartEdit(BaseModel):
+    """What a person changed on one piece of furniture. Each field given replaces that field of the piece's edits."""
+
+    model_config = ConfigDict(extra="forbid")
+    dx: float | None = Field(None, ge=-20, le=20, description="Shift from the scanned place along the plan's x (m).")
+    dy: float | None = Field(None, ge=-20, le=20, description="Shift from the scanned place along the plan's y (m).")
+    yaw_deg: float | None = Field(None, ge=-360, le=360, description="Turn about the piece's centre, counter-clockwise from above.")
+    label: str | None = Field(None, max_length=40, description='The name people read. "" gives the scanner\'s name back.')
+    category: str | None = Field(None, pattern="^(sofa|chair|table|bed|cabinet|television|appliance|stairs|furniture)$")
+    hidden: bool | None = Field(None, description="True: the piece is not in the room (the scanner saw one that is not there).")
+
+
 class ConfigRequest(BaseModel):
     """Exactly one of the three."""
 
@@ -107,6 +120,19 @@ class Annotation(BaseModel):
     z: float = Field(ge=-20, le=20)
 
 
+class Revalidated(StaticFiles):
+    """The app's files, each with ``Cache-Control: no-cache``.
+
+    A browser then asks on every load if its copy is current (a 304 answer of a few bytes). Without the
+    header it guesses a lifetime, and after an update it runs new and old modules together.
+    """
+
+    def file_response(self, *args, **kwargs) -> Response:  # noqa: ANN002, ANN003
+        response = super().file_response(*args, **kwargs)
+        response.headers["cache-control"] = "no-cache"
+        return response
+
+
 def create_app(engine: Engine, token: str = "") -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -123,6 +149,7 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
                 engine.recorder.stop()
             if engine.archive is not None:
                 engine.archive.close()
+            engine.journal.close()
             if engine.status["mode"] == "live":
                 engine.save_room()
 
@@ -131,7 +158,6 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
             raise HTTPException(401, "this action needs the access token")
 
     app = FastAPI(title="radarscope", version=__version__, lifespan=lifespan)
-    app.mount("/static", StaticFiles(directory=STATIC), name="static")
     rec_dir = engine.recorder.directory
 
     def recording(name: str) -> Path:
@@ -151,9 +177,17 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
                 "started_unix": m.get("started_unix"), "seconds": round(dur, 1) if dur else None,
                 "frames": m.get("frames"), "profile": m.get("profile_name", "presence_5hz"), "has_sidecar": bool(m)}
 
+    # The page names its files under /static/<build>/, and the build changes with any file. So after an
+    # update no browser can run a module it kept from before, whatever it cached and for how long.
+    files = [p for p in sorted(STATIC.rglob("*")) if p.is_file()]
+    build = hashlib.sha256("".join(f"{p.name}:{p.stat().st_mtime_ns}:{p.stat().st_size};" for p in files).encode()).hexdigest()[:12]
+    page = (STATIC / "index.html").read_text().replace("/static/", f"/static/{build}/")
+    app.mount(f"/static/{build}", Revalidated(directory=STATIC), name="static-build")
+    app.mount("/static", Revalidated(directory=STATIC), name="static")
+
     @app.get("/")
-    async def index() -> FileResponse:
-        return FileResponse(STATIC / "index.html", headers={"cache-control": "no-cache"})
+    async def index() -> Response:
+        return Response(page, media_type="text/html", headers={"cache-control": "no-cache"})
 
     @app.get("/healthz")
     async def healthz() -> JSONResponse:
@@ -338,6 +372,55 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
             raise HTTPException(404, "no scan is stored; run `radarscope scan <file>` on the service host")
         body = await asyncio.to_thread(engine.scene.mesh_json)
         return Response(body, media_type="application/json", headers={"cache-control": "no-cache"})
+
+    @app.get("/api/scene/plan")
+    async def scene_plan() -> dict:
+        """The floor plan of a room plan with named parts: rooms, and the outline of each wall and piece of furniture."""
+        plan = await asyncio.to_thread(engine.scene.plan)
+        if plan is None:
+            raise HTTPException(404, "the stored scan has no named parts; store a room plan with `radarscope scan <file>`")
+        return plan
+
+    @app.get("/api/scene/fusion")
+    async def scene_fusion() -> dict:
+        """The radar's room model on the room plan at the stored pose: reflectors by surface, walked and dwell cells by room."""
+        def read() -> dict | None:
+            return engine.scene.fusion(engine.room.snapshot())
+
+        out = await asyncio.to_thread(read)
+        if out is None:
+            raise HTTPException(404, "the stored scan has no named parts; store a room plan with `radarscope scan <file>`")
+        return out
+
+    @app.put("/api/scene/parts/{name}", dependencies=[Depends(writer)])
+    async def scene_part(name: str, body: PartEdit) -> dict:
+        """Move, turn, rename, re-class or hide one piece of furniture of the room plan. The stored scan stays as it is."""
+        try:
+            return await asyncio.to_thread(engine.scene.edit_part, name, body.model_dump(exclude_none=True))
+        except KeyError:
+            raise HTTPException(404, "no such piece of furniture in the room plan") from None
+
+    @app.delete("/api/scene/parts/{name}", dependencies=[Depends(writer)])
+    async def scene_part_reset(name: str) -> dict:
+        try:
+            return await asyncio.to_thread(engine.scene.edit_part, name, None)
+        except KeyError:
+            raise HTTPException(404, "no such piece of furniture in the room plan") from None
+
+    # -- the activity journal -------------------------------------------------------------------
+
+    @app.get("/api/activity")
+    async def activity(limit: int = 100, since: float | None = None, kinds: str | None = None, lines: bool = False) -> dict:
+        """The newest entries of the activity journal first. ``kinds``: a comma list. ``lines``: include the floor line of each path."""
+        want = {k for k in (kinds or "").split(",") if k} or None
+        j = engine.journal
+        return {"events": j.events(max(1, min(limit, 5000)), since, want, lines), "counts": j.counts, "write_errors": j.write_errors,
+                "directory": str(j.directory) if j.directory else None}
+
+    @app.get("/api/activity/summary")
+    async def activity_summary(hours: float = 24.0) -> dict:
+        """Stay time per place and paths between places over the last hours, from the journal entries in memory."""
+        return engine.journal.summary(max(0.1, min(hours, 24 * 30)), engine.activity.open_stays())
 
     @app.put("/api/scene/pose", dependencies=[Depends(writer)])
     async def scene_pose(body: PoseModel) -> dict:

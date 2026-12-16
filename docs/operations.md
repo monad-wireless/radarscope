@@ -98,46 +98,57 @@ Size: one recording of `presence_8hz` on 2026-12-14 held 4.1 MB for about 98 s, 
 per day. This is an estimate from one file. A Summary of a full one-hour file runs the whole classifier
 over it and takes much longer than a Summary of a short recording (not measured).
 
-## Room scan
+## Room plan
 
-A 3D scan of the room (GLB, OBJ or PLY, for example from a phone's LiDAR scanner) can be the background
-of both 3D views.
+The Live view shows the room from a room plan: a scan file whose objects have names (`Wall_0`,
+`Floor_Kitchen`, `sofa_rect_0`). A RoomPlan export has them, for example the GLB or OBJ file of a
+Polycam room-plan scan.
 
 ```bash
 uv sync --extra scan                                   # trimesh and pillow, needed only for this command
-uv run radarscope scan room.glb --config <config> --pose 1.45 -1.3 0.05 0
+uv run radarscope scan plan.glb --config <config> --pose 1.27 1.85 0.78 -138
 ```
 
-The command merges the vertices of each 5 cm cube (`--cell`), keeps their mean colour, and writes
-`<recording dir>/_state/scene.npz` and `scene-pose.json`. Restart the service to load a new scan. The radar
-host does not need trimesh: convert on another machine and copy the two files into `_state`.
+The command keeps each named object as one part and writes `<recording dir>/_state/scene.npz` and
+`scene-pose.json`. It sets the edits of an older plan aside (`scene-edits.old.json`). Restart the service
+to load a new plan. The radar host does not need trimesh: convert on another machine and copy the two
+files into `_state`.
 
-`--pose` is the radar in the scan's frame: x, y, height (metres, Z up) and the turn of the boresight from
-the scan's +Y axis toward +X (degrees). A glTF file is Y up, and the command turns it: a glTF point
-(x, y, z) is at (x, −z, y). Set the pose later in the app (Room view, "Radar in the scan"): the picture
-moves as you type, and "Save pose" stores it. A good pose puts the steady reflectors on walls and
-furniture. Distance is the sharp quantity.
+`--pose` is the radar in the plan's frame: x, y, height above the plan's floor (metres, Z up) and the turn
+of the boresight from the plan's +Y axis toward +X (degrees). The command finds the up axis from the
+floors, so a Y-up file is turned: a point (x, y, z) of the file is at (x, −z, y).
 
-The service draws whatever `scene.npz` holds: `vertices`, `faces`, `colors`, `normals` and a JSON `meta`.
-A modelled room (walls and furniture with one flat colour per piece) sets `"shaded": true` in `meta`, and
-the app then lights it. To go back to the scan, put the scan's file back under the name `scene.npz` and
-restart.
+Set the pose in the app: Live, Edit. Drag the radar on the plan, drag its white handle to turn it, then
+Save pose. A right-click on the floor has "The radar is here" and "The radar looks at this point".
+"Does the pose fit the radar data" shows where the walked cells fall at the pose on the screen. A body
+walks on free floor, so a higher share on free floor is a better fit. Height and the left-right sign
+do not change that number much: set them from what you know.
 
-In the Room view, a click on the room keeps that point: its coordinates from the radar and in the scan,
-with "Copy", "Name it" and "The radar is here" (which moves the pose there). The tracks map of the Live
-view shows the position under the mouse, and a click copies it.
+To correct the plan, right-click a piece of furniture: rename, change its class, turn, hide. In Edit,
+drag a piece to move it. The edits are in `_state/scene-edits.json` and the stored scan is not changed.
 
-Measured on 2026-12-14 with one living-room scan (160,554 vertices, 41,683 after the merge): an automatic
-pose search over 51,714 poses was not decisive. The best pose explained 80 % of 40 steady reflectors, the
-99th percentile of all poses 67.5 %, and poses with and without swapped left and right scored within one
-reflector. The pose is therefore set by hand.
+A file without room-plan names (a photographic mesh) is still stored, thinned to 5 cm cells (`--cell`),
+but the Live view does not draw it.
+
+Measured on 2026-12-14 with a photographic scan: an automatic pose search on 40 steady reflectors was not
+decisive (best pose 80 %, 99th percentile of all poses 67.5 %). Measured on 2026-12-16 with a room plan
+and 37 hours of radar time (720 walked cells): with the radar fixed below the television, the best turn
+put 89.6 % of the walked cells on free floor, a turn straight at the opposite wall 76.5 %, and the best
+turn with left and right swapped 88.3 %. The left-right sign is therefore not decided by this number.
+
+## Activity journal
+
+The service writes one JSON line per event to `<recording dir>/_state/events/YYYY-MM-DD.jsonl` (UTC day):
+walks with their line on the floor, stays with their place and length (`docs/api.md`). The files grow by
+a few hundred bytes per event and nothing removes them. A replay writes nothing. A write error is logged,
+counted in `GET /api/activity` (`write_errors`), and does not stop the radar loop.
 
 ## Troubleshooting
 
 | Symptom | Cause | Action |
 |---|---|---|
 | The firmware does not answer after a configuration change | One frame did not fit its period (chirps + processing + UART), so the demo halted. Two cases on 2026-12-14 | Press S2. A USB port power cycle from the host did not recover it. radarscope refuses such a configuration from every entry point, so this needs a bypass of the service. |
-| The 3D scene of the Live view moves in steps | With a room scan, the 3D scene draws at most 4 times per second | Switch "Scan" off in the Live view. The tracks map and the speed picture are not affected. |
+| The Live view says that no room plan is stored | The stored scan has no named parts, or there is none | Store a room plan (above). The Signals view works without it. |
 
 | Symptom | Cause | Action |
 |---|---|---|

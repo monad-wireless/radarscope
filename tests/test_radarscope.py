@@ -106,6 +106,7 @@ def test_scene_decimates_keeps_a_pose_and_serves_the_mesh(profile, tmp_path: Pat
         assert info["present"] and info["vertices"] == len(dv) and info["pose"]["yaw_deg"] == 0.0
         mesh = client.get("/api/scene/mesh").json()
         assert len(mesh["v"]) == 3 * len(dv) and len(mesh["f"]) == 3 * len(df) and mesh["v"][1] == 3000
+        assert client.get("/api/scene/plan").status_code == 404 and client.get("/api/scene/fusion").status_code == 404  # no named parts
         body = {"x": 1.0, "y": -1.3, "z": 0.05, "yaw_deg": 5.0, "mirror": False}
         assert client.put("/api/scene/pose", json=body).status_code == 401
         assert client.put("/api/scene/pose", json=body, headers={"x-radarscope-token": "t"}).json() == body
@@ -115,6 +116,161 @@ def test_scene_decimates_keeps_a_pose_and_serves_the_mesh(profile, tmp_path: Pat
 
 def scene_frames(profile):
     return scene(profile, 1, None, np.random.default_rng(1))[0]
+
+
+def _box(x0, y0, z0, x1, y1, z1):
+    v = np.array([[x, y, z] for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)], float)
+    f = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1],
+                  [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+    return v, f
+
+
+def _join(*boxes):
+    v, f, off = [], [], 0
+    for bv, bf in boxes:
+        v.append(bv); f.append(bf + off); off += len(bv)
+    return np.concatenate(v), np.concatenate(f)
+
+
+def _room_scene(directory: Path):
+    """One room of 4 m x 3 m with a sofa, and the radar at (2, 2) looking along +X."""
+    from radarscope.scene import Pose, Scene, build_parts
+
+    scene_ = Scene(directory)
+    scene_.store(build_parts({"Floor_Living_Room": _box(0, 0, -0.1, 4, 3, 0), "Wall_0": _box(4, 0, 0, 4.1, 3, 2.5),
+                              "sofa_rect_0": _box(0.5, 0.2, 0, 2.5, 1.0, 0.8)}, "plan.obj"))
+    scene_ = Scene(directory)
+    scene_.set_pose(Pose(2.0, 2.0, 1.0, 90.0))
+    return scene_
+
+
+def test_a_person_edits_a_piece_and_the_stored_scan_stays(tmp_path: Path):
+    from radarscope.scene import Scene
+
+    scene_ = _room_scene(tmp_path)
+    before = scene_.version
+    moved = scene_.edit_part("sofa_rect_0", {"dx": 1.0, "yaw_deg": 90.0, "label": "couch"})
+    # 2.0 m x 0.8 m about its centre (1.5, 0.6), turned a quarter, then shifted 1 m along x
+    assert moved["label"] == "couch" and moved["min"][:2] == pytest.approx([2.1, -0.4], abs=1e-3)
+    assert moved["max"][:2] == pytest.approx([2.9, 1.6], abs=1e-3)
+    assert scene_.version != before and scene_.locate(0.0, 0.5)["room"] == "Living Room"
+    assert Scene(tmp_path).plan()["parts"][2]["label"] == "couch"  # kept on disk, read at the next start
+    assert scene_.edit_part("sofa_rect_0", {"hidden": True})["hidden"] and scene_.locate(-1.5, 0.5)["piece"] is None
+    back = scene_.edit_part("sofa_rect_0", None)
+    assert back["label"] == "sofa" and back["max"][:2] == pytest.approx([2.5, 1.0]) and not back.get("hidden")
+    with pytest.raises(KeyError):
+        scene_.edit_part("Wall_0", {"dx": 1.0})  # only furniture moves
+
+
+def test_activity_follows_a_walk_to_the_sofa_and_the_journal_keeps_it(tmp_path: Path):
+    from radarscope.activity import Activity
+    from radarscope.journal import Journal
+    from radarscope.pipeline import State
+
+    scene_ = _room_scene(tmp_path / "_state")
+    act, journal = Activity(scene_), Journal(tmp_path / "events")
+    got: list[dict] = []
+
+    def frame(t: float, tracks=(), stills=(), people=0) -> None:
+        got.extend(journal.append(act.update(State(t, int(t * 8), 0, "moving" if tracks else "empty", True, list(stills), [],
+                                                   tracks=list(tracks), people=people))))
+
+    t = 1000.0
+    for i in range(41):  # a body walks from (3.5, 2.0) to (1.5, 1.2) in the plan: next to the sofa
+        k = i / 40
+        frame(t, [{"id": 1, "x": 0.8 * k, "y": 1.5 - 2.0 * k, "z_lo": -0.6, "z_hi": 0.7, "shadow": False}], people=1)
+        t += 0.125
+    for _ in range(8 * 20):  # then a still target holds that place for 20 s
+        frame(t, stills=[Target("still", 0.94, 122.0, 0.8, -0.5, None, 24.0, breath_per_min=15.0, dwell_s=None)], people=1)
+        t += 0.125
+    for _ in range(8 * 90):  # then nothing
+        frame(t)
+        t += 0.125
+
+    assert [e["kind"] for e in got] == ["occupied", "path", "stay_start", "stay_end", "vacant"]
+    assert [e["seq"] for e in got] == [1, 2, 3, 4, 5]
+    path, start, end = got[1], got[2], got[3]
+    assert path["came_from"]["room"] == "Living Room" and path["came_from"]["piece"] is None and path["to"]["label"] == "sofa"
+    assert path["length_m"] == pytest.approx(2.15, abs=0.2) and path["height_vs_radar_m"] == [-0.6, 0.7]
+    assert path["line"][0][:2] == [3.5, 2.0]
+    assert start["arrived_by"] == 1 and start["at"]["piece"] == "sofa_rect_0" and not start["at"]["on"]
+    assert end["duration_s"] == pytest.approx(20.0, abs=0.3) and end["repeat_per_min"] == 15.0
+    assert end["arrived_height_vs_radar_m"] == [-0.6, 0.7]
+    journal.close()
+
+    again = Journal(tmp_path / "events")  # a restart continues the numbering and still knows the day
+    assert again.sequence == 5 and len(again.recent) == 5
+    assert again.events(limit=2, lines=False)[0]["kind"] == "vacant" and "line" not in again.events(kinds={"path"}, lines=False)[0]
+    summary = again.summary(hours=1, now=t)
+    assert summary["paths"] == 1 and summary["stays"][0]["place"] == "sofa" and summary["moves"][0]["move"] == "Living Room → sofa"
+
+
+def test_room_plan_keeps_named_parts_and_places_radar_data_on_them(profile, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from radarscope.scene import Pose, Scene, build_parts, describe_part, explain, floor_use, surface_samples
+    from radarscope.server import create_app
+
+    assert describe_part("storage_cabinet_tall2_1")["label"] == "cabinet" and describe_part("Joint_3")["kind"] == "wall"
+    # one room of 4 m x 3 m, Z up: a wall with a 1 m doorway, a plain wall, a sofa
+    z_up = {
+        "Floor_Living_Room": _box(0, 0, -0.1, 4, 3, 0),
+        "Ceiling_Living_Room_0": _box(0, 0, 2.5, 4, 3, 2.5),
+        "Wall_0": _join(_box(0, 3, 0, 1.5, 3.1, 2.5), _box(2.5, 3, 0, 4, 3.1, 2.5), _box(1.5, 3, 2.0, 2.5, 3.1, 2.5)),
+        "Wall_1": _box(4, 0, 0, 4.1, 3, 2.5),
+        "sofa_rect_0": _box(0.5, 0.2, 0, 2.5, 1.0, 0.8),
+    }
+    # the file is Y up, as a room-plan export is: the converter finds that from the floor and turns it back
+    y_up = {n: (np.column_stack([v[:, 0], v[:, 2], -v[:, 1]]), f) for n, (v, f) in z_up.items()}
+    mesh = build_parts(y_up, "plan.obj")
+    meta = json.loads(str(mesh["meta"]))
+    parts = {p["name"]: p for p in meta["parts"]}
+    assert meta["structured"] and [p["kind"] for p in meta["parts"]] == ["ceiling", "floor", "wall", "wall", "furniture"]
+    assert parts["Ceiling_Living_Room_0"]["room"] == "Living Room" and parts["sofa_rect_0"]["room"] == "Living Room"
+    assert parts["sofa_rect_0"]["max"] == pytest.approx([2.5, 1.0, 0.8]) and meta["rooms"][0]["area_m2"] == 12.0
+    assert len(mesh["face_part"]) == len(mesh["faces"]) == 12 * 7
+
+    scene_ = Scene(tmp_path / "_state")
+    scene_.store(mesh)
+    scene_ = Scene(tmp_path / "_state")
+    pose = Pose(2.0, 2.0, 1.0, 90.0)  # boresight along +X: the plain wall is 2 m ahead
+    scene_.set_pose(pose)
+    plan = scene_.plan()
+    door = next(p for p in plan["parts"] if p["name"] == "Wall_0")["openings"]
+    assert [o["kind"] for o in door] == ["doorway"] and door[0]["width_m"] == pytest.approx(1.0, abs=0.05)
+    assert next(p for p in plan["parts"] if p["name"] == "Wall_1")["openings"] == []
+
+    refs = [{"range_m": 2.0, "az_deg": 0.0, "el_deg": 0.0}, {"range_m": 1.0, "az_deg": 0.0, "el_deg": 0.0}]
+    out = explain(*surface_samples(mesh), refs, pose)
+    hit, miss = out["reflectors"]
+    assert hit["match"] == "surface" and meta["parts"][hit["part"]]["name"] == "Wall_1" and abs(hit["range_gap_m"]) <= 0.07
+    assert miss["match"] == "none" and out["surface"] == 1 and 0 < hit["chance"] < 0.5
+
+    # radar cells: one on free floor, one on the sofa, one beyond the wall
+    use = floor_use(plan, pose, [[0.0, 1.0, 0.0, 10], [1.5, -0.5, 0.0, 30], [0.0, 5.0, 0.0, 10]], [[1.5, -0.5, 120]])
+    assert use["walked"]["free"] == 0.2 and use["walked"]["furniture"] == 0.6 and use["walked"]["outside"] == 0.2
+    assert use["dwell"]["furniture"] == 1.0 and use["dwell"]["by_room"] == {"Living Room": 1.0}
+
+    rec = Recorder(tmp_path)
+    path = rec.start("api", "", "presence_5hz", profile.text, "test")
+    rec.write(0.0, make_packet(0, None, scene_frames(profile)), "empty", 0, None)
+    rec.stop()
+    engine = Engine(packaged_profiles(), _no_sensor, Recorder(tmp_path), replay=path, loop_source=False, replay_speed=0,
+                    state_dir=tmp_path / "_state")
+    with TestClient(create_app(engine)) as client:
+        info = client.get("/api/scene").json()
+        assert info["structured"] and len(info["parts"]) == 5
+        # a cached old module beside a new one breaks the page: the page names its files under a build path
+        import re
+
+        src = re.search(r'src="(/static/[0-9a-f]{12}/app\.js)"', client.get("/").text)
+        assert src and client.get(src.group(1)).headers["cache-control"] == "no-cache"
+        assert client.get(src.group(1).replace("app.js", "vendor/three.module.min.js")).status_code == 200
+        assert client.get("/static/twin.js").status_code == 200  # the plain path stays for other clients
+        assert len(client.get("/api/scene/mesh").json()["p"]) == 84
+        assert [r["name"] for r in client.get("/api/scene/plan").json()["rooms"]] == ["Living Room"]
+        fusion = client.get("/api/scene/fusion").json()
+        assert fusion["pose"]["yaw_deg"] == 90.0 and fusion["count"] == 0 and fusion["floor"]["walked"]["cells"] == 0
 
 
 def test_tracker_follows_two_walkers_and_keeps_their_ids():
@@ -182,7 +338,7 @@ def test_service_api_validates_applies_and_streams(profile, tmp_path: Path):
         applied = client.put("/api/v1/config", json={"cfg": packaged_profiles()["low_latency"].text})
         assert applied.status_code == 202 and applied.json()["origin"] == "raw" and engine.profiles["raw"].n_doppler == 32
         doc = client.get("/api/v1/asyncapi.json").json()
-        assert doc["asyncapi"] == "3.0.0" and set(doc["components"]["messages"]) == {"config", "frame", "labels", "status"}
+        assert doc["asyncapi"] == "3.0.0" and set(doc["components"]["messages"]) == {"config", "frame", "labels", "status", "activity"}
         assert client.get("/api/v1/events?types=nope").status_code == 400
         labels = client.get("/api/v1/labels").json()
         assert labels["type"] == "dev.radarscope.labels.v1" and labels["specversion"] == "1.0" and labels["data"]["scene"] == "empty"

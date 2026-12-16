@@ -50,6 +50,27 @@ Added on 2026-12-14 (late):
 | `scene.py` | The stored room scan, the radar's pose in it, the scan converter and the pose search. | numpy (trimesh for the converter only) |
 | `static/service.js`, `static/scene3d.js` | The Service view and the canvas panels; the room scan as a mesh in the radar's frame. | – |
 
+Added on 2026-12-16:
+
+| Module | Responsibility | Depends on |
+|---|---|---|
+| `scene.py` (room plan) | A scan with named parts: rooms, furniture, doorways. The edits a person makes to a piece. Where a point of the radar's frame is on the plan (`locate`). The radar's room model on the plan (`fusion`). | numpy |
+| `activity.py` | Follow tracks and still targets over time and return events: occupied, vacant, room, path, stay. No I/O. | `pipeline.py`, `scene.py` |
+| `journal.py` | Number the events, append them to one file per day, keep the newest in memory, answer queries and the summary. | `activity.py` |
+| `static/twin.js` | The Live view: the room in 3D (three.js) and as a floor plan, the tools that edit the plan, the activity list. | `scene3d.js` |
+
+**Derive, then store.** `activity.py` turns a frame's state into events and touches no file. `journal.py`
+stores them and knows nothing about radar data. The engine joins the two in one line. A later consumer
+(a database loader, a classifier of postures) reads the journal or the event stream and needs no change
+in the loop.
+
+**The app draws only what changed.** The Live view has one WebGL picture and one canvas. A radar frame
+updates one point buffer and a few small objects. The fixed layers of the plan are drawn once into their
+own canvas. The WebGL picture is drawn at most 30 times per second and not at all while nothing changes.
+The plots of the Signals view are made when that view is first opened. Measured on 2026-12-16 against the
+live radar: the old Live view (a plotly 3D scene with a 60,000-vertex mesh) blocked the browser's main
+thread for 3.6 s of 20 s in 65 tasks of up to 99 ms.
+
 **Two streams, one loop.** The app's WebSocket (`/ws`) carries everything the app draws, maps included.
 The service API (`/api/v1/events`, `/api/v1/ws`) carries CloudEvents for other programs. Both are fed by
 the same line of the engine loop, so they cannot disagree.

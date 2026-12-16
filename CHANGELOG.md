@@ -9,6 +9,26 @@ the tag otherwise.
 
 ### Added
 
+- **Room plan.** `radarscope scan` keeps a scan file with room-plan names (`Wall_0`, `Floor_Kitchen`,
+  `sofa_rect_0`) as named parts: rooms with their floor area, furniture, doorways and windows. Nothing is
+  merged or thinned. `GET /api/scene/plan`, `GET /api/scene/fusion` (the radar's reflectors, walked cells and
+  stay cells on the plan at the stored pose, with the score a random pose gets).
+- **Edits of the plan.** `PUT` and `DELETE /api/scene/parts/{name}`: move, turn, rename, re-class or hide a
+  piece of furniture. The stored scan is not changed.
+- **Activity journal** (`activity.py`, `journal.py`): events `occupied`, `vacant`, `room`, `path`,
+  `stay_start`, `stay_end` from the live frames, with place names from the room plan. One JSON line per
+  event in `_state/events/`. `GET /api/activity`, `GET /api/activity/summary`, CloudEvents type `activity`.
+- **Live view** (`twin.js`, three.js 0.160.1 vendored): the room in 3D and as a floor plan with points,
+  bodies, still targets, journal walks, stay cells, the radar image and reflectors. A right-click on a
+  piece, the floor or the radar opens its tools. Edit mode: drag the radar, its turn handle or a piece.
+
+### Changed
+
+- The app has the views Live, Signals, Recordings, Service and System. The Room view and the plotly 3D
+  scene are removed. The plots of the radar's own frame are in Signals and are made when it is opened.
+- The default event types of `/api/v1/events` and `/api/v1/ws` now include `activity`.
+- A room plan in the 3D views replaces the photographic scan: `scan.trace` and the pick tools are gone.
+
 - **Continuous archive** (`archive.py`, config section `[archive]`, off by default). The service writes every
   frame of the live sensor to `<recording dir>/continuous`, one replayable file per hour, and removes the
   oldest files by age, total size and free disk space. `GET /api/archive`, a list in the Recordings view,

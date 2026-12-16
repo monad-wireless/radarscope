@@ -64,6 +64,23 @@ _DATA = {
             "quality": {"type": "object", "description": "Frame rate, lost frames, the radar's timing and temperature, the service delay."},
         },
     },
+    "activity": {
+        "type": "object",
+        "description": "One entry of the activity journal: a change that the service derived from the frames. "
+                       "It describes detections, not identified persons, postures or activities.",
+        "properties": {
+            "seq": {"type": "integer", "description": "Number of the entry in the journal. It continues across a restart."},
+            "t": _NUM, "kind": {"enum": ["occupied", "vacant", "room", "path", "stay_start", "stay_end"]},
+            "track": {"type": "integer"}, "room": {"type": ["string", "null"]},
+            "came_from": {"description": "path: the place where the track started. room: the room it left."},
+            "to": {"type": "object", "description": "path: the place where the track ended (room, piece, label, on, xy)."},
+            "at": {"type": "object", "description": "stay: the place (room, piece, label, on, xy in the plan's frame)."},
+            "duration_s": _NUM, "length_m": _NUM, "mean_speed_ms": _NUM,
+            "line": {"type": "array", "description": "path: [x, y, seconds from its start] in the plan's frame.", "items": {"type": "array", "items": _NUM}},
+            "repeat_per_min": {"type": ["number", "null"], "description": "stay_end: median rate of the repeating slow motion. A candidate for breathing."},
+            "pose": {"type": "object", "description": "The radar's pose in the plan when the entry was written."},
+        },
+    },
     "status": {"type": "object", "description": "Stream state, sent when a stream ends or fails.",
                "properties": {"up": {"type": "boolean"}, "mode": {"type": "string"}, "profile": {"type": "string"}, "error": {"type": ["string", "null"]}}},
 }

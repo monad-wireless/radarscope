@@ -15,9 +15,11 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .activity import Activity
 from .analysis import recording_profile
 from .archive import Archive
 from .events import EventBus, LatencyStats
+from .journal import Journal
 from .pipeline import Pipeline, Settings, State
 from .profile import CLASSIFYING, DEFAULT, PACKAGED, Profile
 from .protocol import PacketError, parse_packet
@@ -54,6 +56,8 @@ class Engine:
         self.room = self._open_room(self.profile_name)
         self.annotations = Annotations(self.state_dir / "annotations.json" if self.state_dir else None)
         self.scene = Scene(self.state_dir)
+        self.activity = Activity(self.scene)
+        self.journal = Journal(self.state_dir / "events" if self.state_dir else None)
         self.subscribers: set[asyncio.Queue[dict]] = set()
         self.status: dict = {"source": None, "mode": "replay" if self.replay else "live", "profile": self.profile_name,
                              "up": False, "error": None, "fps": 0.0, "bad_packets": 0, "replay_file": None}
@@ -253,6 +257,12 @@ class Engine:
                         if age_ms is not None:
                             self.latency.add(age_ms)
                         msg["service_ms"] = round(age_ms, 2) if age_ms is not None else None
+                        # the journal follows the live room only: a replay is another time, and often another place
+                        happened = self.journal.append(self.activity.update(state)) if mode == "live" else []
+                        if happened:
+                            msg["activity"] = [{k: v for k, v in ev.items() if k != "line"} for ev in happened]
+                            for ev in happened:
+                                self.bus.emit("activity", ev, ev["t"])
                         self._publish(msg)
                         self.bus.emit("frame", {"t": state.t, "frame_number": state.frame_number, "config_id": profile.config_id,
                                                 "scene": state.scene, "people": state.people, "points": state.points,
