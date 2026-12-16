@@ -30,7 +30,7 @@ def make_packet(frame_number: int, points: np.ndarray | None = None, azimuth: np
 
 @pytest.fixture(scope="session")
 def profile() -> Profile:
-    return load_profile(None)
+    return load_profile(None, "presence_5hz")  # the first profile: 256 range bins, 5 frames/s
 
 
 def scene(profile: Profile, n_frames: int, breath_hz: float | None, rng: np.random.Generator,

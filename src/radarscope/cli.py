@@ -15,9 +15,10 @@ from pathlib import Path
 
 from . import __version__
 from .analysis import analyze_recording
+from .archive import GB, Archive
 from .config import Config, load_config
 from .engine import Engine
-from .profile import PACKAGED, Profile, load_profile, packaged_profiles
+from .profile import DEFAULT, PACKAGED, Profile, load_profile, packaged_profiles
 from .recorder import Recorder
 from .sources import DemoSource, SensorSource, Source
 
@@ -42,7 +43,7 @@ def _profiles(cfg: Config) -> tuple[dict[str, Profile], str]:
     if cfg.profile_path:
         profiles["custom"] = load_profile(Path(cfg.profile_path))
         return profiles, "custom"
-    return profiles, "presence_5hz"
+    return profiles, DEFAULT
 
 
 def _engine(cfg: Config, loop_source: bool = True, profile_name: str | None = None, keep_room: bool = False) -> Engine:
@@ -64,6 +65,12 @@ def _engine(cfg: Config, loop_source: bool = True, profile_name: str | None = No
         loop_source=loop_source,
         # a demo keeps its own room model, so it never mixes with the real room
         state_dir=Path(cfg.recording_dir) / ("_state_demo" if cfg.demo else "_state") if keep_room else None,
+        # only the service archives, and only a real sensor: a demo would archive its own recordings again
+        archive=Archive(
+            Path(cfg.archive_dir) if cfg.archive_dir else Path(cfg.recording_dir) / "continuous",
+            segment_s=cfg.archive_segment_minutes * 60, max_age_s=cfg.archive_max_days * 86400,
+            max_bytes=cfg.archive_max_gb * GB, min_free_bytes=cfg.archive_min_free_gb * GB,
+        ) if keep_room and cfg.archive_enabled and not cfg.demo else None,
     )
 
 
@@ -110,6 +117,20 @@ def cmd_analyze(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_scan(args: argparse.Namespace) -> int:
+    from .scene import Pose, Scene, convert
+
+    cfg = _config(args)
+    scene = Scene(Path(cfg.recording_dir) / "_state")
+    scene.store(convert(Path(args.file), args.cell))
+    if args.pose:
+        x, y, z, yaw = args.pose
+        scene.set_pose(Pose(x, y, z, yaw))
+    print(json.dumps(Scene(scene.directory).info(), indent=2))
+    print("restart the service to load the scan")
+    return 0
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     ap = argparse.ArgumentParser(prog="radarscope", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -139,6 +160,14 @@ def main() -> int:
     a.add_argument("file")
     a.add_argument("--config")
     a.set_defaults(fn=cmd_analyze)
+
+    c = sub.add_parser("scan", help="store a 3D scan of the room (GLB, OBJ, PLY) as the background of the 3D views")
+    c.add_argument("file")
+    c.add_argument("--config")
+    c.add_argument("--cell", type=float, default=0.05, help="size of one mesh cell in metres (default 0.05)")
+    c.add_argument("--pose", type=float, nargs=4, metavar=("X", "Y", "Z", "YAW"),
+                   help="the radar in the scan frame (metres, Z up; a glTF point x y z is x -z y) and its yaw in degrees")
+    c.set_defaults(fn=cmd_scan)
 
     args = ap.parse_args()
     return args.fn(args)

@@ -9,6 +9,47 @@ the tag otherwise.
 
 ### Added
 
+- **Continuous archive** (`archive.py`, config section `[archive]`, off by default). The service writes every
+  frame of the live sensor to `<recording dir>/continuous`, one replayable file per hour, and removes the
+  oldest files by age, total size and free disk space. `GET /api/archive`, a list in the Recordings view,
+  metrics `radarscope_archive_writing` and `radarscope_archive_removed_total`. See `docs/operations.md`.
+- **Service API v1** ("radar as a service"). `PUT /api/v1/config` takes a packaged profile, a request in
+  physical terms (`spec`: reach, range step, fastest speed, speed step, frame rate, outputs) or raw radar
+  commands. `POST /api/v1/config/validate` checks one without touching the radar. `GET /api/v1/events`
+  (Server-Sent Events, resumes with `Last-Event-ID`) and `WS /api/v1/ws` send CloudEvents 1.0 with a
+  sequence number: `config`, `labels` (once per second), `frame`, `status`. `GET /api/v1/capabilities`,
+  `/api/v1/labels`, `/api/v1/stats`, and an AsyncAPI 3.0 document at `/api/v1/asyncapi.json`. Errors are
+  RFC 9457 problem details. See `docs/api.md`.
+- **Designer** (`designer.py`): turns a request into radar commands and says what it rounded.
+- **Profiles** `presence_8hz` (the new default: 0.126 m/s speed bins in place of 0.81, 8 frames/s, 5.6 m),
+  `doppler_3hz` (the radar's range-Doppler map) and `low_latency` (points only, 18 frames/s).
+- **Tracker** (`tracker.py`): moving points are grouped and followed with one Kalman filter per body.
+  Tracks have an id, a velocity and a 30 s path. A weak track behind a stronger one in the same direction
+  is marked as a shadow. A place where a track ended, or where a still target was when a motion started,
+  stays as a parked place.
+- **People estimate**: tracks + still targets + parked places. Not validated against a head count.
+- **Speed over time**: per frame, the summed signal of the moving points per speed bin.
+- **Radar statistics**: processing time, UART time, time left per frame and temperature, from the demo's
+  statistics output, in every frame message.
+- **Room scan.** `radarscope scan <file>` stores a 3D scan of the room (GLB, OBJ, PLY; optional extra
+  `scan`). Both 3D views draw it with its colours, in the radar's frame, cut open on the radar's side.
+  `GET /api/scene`, `GET /api/scene/mesh`, `PUT /api/scene/pose`. The Room view has pose controls that
+  move the picture as you type. With a scan, the Live 3D scene draws at most 4 times per second and never
+  holds back the canvas panels.
+- **App.** A Service view (designer with a frame-time budget bar, apply, a live view of the event stream,
+  code to copy). In the Live view: a tracks map and a speed-over-time picture, both drawn on a canvas, a
+  people estimate, and the age of the picture with its parts.
+
+### Changed
+
+- **A profile is checked against the whole frame, not only the UART.** Chirps + radar processing + UART
+  output must stay under 90 % of the period, with room for 150 points. Two profiles that passed the old
+  check halted the board. The radar cube size, the band and the loop count are checked too.
+- The still-target stage runs in a worker thread on a live stream. It took 23 to 53 ms once per second on
+  the frame path.
+- A recording replays with the profile it was made with, also when it is the start recording.
+- A point counts as moving from 1.5 speed bins (0.19 m/s in the fine profiles), at most from 0.4 m/s.
+
 - **Tracks.** A moving person now has a smoothed path of the last 30 s, a body extent (height span and
   width from the moving points) and one track that restarts after a jump of more than 1.2 m.
 - **Dwell.** A still target reports how long its place has held a still target without a break.

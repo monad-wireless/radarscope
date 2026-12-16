@@ -9,6 +9,8 @@
     POST   /api/record/start               {"label": "...", "note": "..."}
     POST   /api/record/stop
     GET    /api/recordings                 recordings with their sidecars, newest first
+    GET    /api/archive?limit=48           the continuous archive: limits, size, newest closed segments
+                                           (a segment name works in the four /api/recordings/{name} calls)
     GET    /api/recordings/{name}/analysis the classifier's offline summary
     GET    /api/recordings/{name}/file     the raw records
     POST   /api/recordings/{name}/replay   play it through the pipeline, then return to the sensor
@@ -26,6 +28,7 @@ Reading stays open: the stream holds no credentials, and a viewer must work on a
 from __future__ import annotations
 
 import asyncio
+import json
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -33,17 +36,59 @@ from dataclasses import asdict
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from . import __version__
+from . import __version__, asyncapi
 from .analysis import analyze_recording, read_sidecar, recording_profile
+from .designer import Spec, design
 from .engine import Engine
+from .events import TYPES, parse_types
 from .pipeline import SCENES
-from .profile import PACKAGED
+from .profile import PACKAGED, Profile, ProfileError, parse_profile
+from .scene import Pose
 
 STATIC = Path(__file__).parent / "static"
+
+
+class SpecModel(BaseModel):
+    """What a client needs from the radar, in physical terms. Every field is optional."""
+
+    model_config = ConfigDict(extra="forbid")
+    max_range_m: float = Field(4.5, ge=0.5, le=20, description="Farthest distance of interest (m). 80 % of the sampled range is usable.")
+    range_resolution_m: float = Field(0.044, ge=0.04, le=0.5, description="Range bin (m). 0.044 is the finest this device gives.")
+    max_speed_ms: float = Field(4.0, ge=0.5, le=13, description="Fastest radial speed without ambiguity (m/s).")
+    speed_resolution_ms: float = Field(0.13, ge=0.02, le=2, description="Speed bin (m/s).")
+    frame_rate_hz: float = Field(8.0, ge=0.5, le=30, description="Frames per second.")
+    points: bool = Field(True, description="Detections with position, radial speed and SNR. Needed for movers and tracks.")
+    azimuth_heatmap: bool = Field(True, description="Complex range x antenna data. Needed for still people and the room image.")
+    range_doppler_heatmap: bool = Field(False, description="The radar's range x speed map. Large: it limits the frame rate.")
+    range_profile: bool = Field(False, description="Power per range bin.")
+    clutter_removal: str = Field("host", pattern="^(host|firmware)$",
+                                 description='"host" keeps static returns; "firmware" sends movers only.')
+    cfar_db: float = Field(15.0, ge=3, le=30, description="Detection threshold (dB). Lower gives more points and more noise.")
+    second_peak: float = Field(0.5, ge=0.05, le=1, description="Report a second direction per range bin from this share of the first.")
+
+
+class PoseModel(BaseModel):
+    """Where the radar is in the scan's frame (metres, Z up)."""
+
+    model_config = ConfigDict(extra="forbid")
+    x: float = Field(ge=-50, le=50)
+    y: float = Field(ge=-50, le=50)
+    z: float = Field(ge=-50, le=50)
+    yaw_deg: float = Field(ge=-180, le=180, description="Boresight on the floor plane, from the scan's +Y axis toward +X.")
+    mirror: bool = Field(False, description="True when the radar's +x axis points to the left of its boresight.")
+
+
+class ConfigRequest(BaseModel):
+    """Exactly one of the three."""
+
+    model_config = ConfigDict(extra="forbid")
+    profile: str | None = Field(None, description="Name of a packaged profile.")
+    spec: SpecModel | None = Field(None, description="What you need; the service designs the chirp.")
+    cfg: str | None = Field(None, max_length=8000, description="Raw commands of the out-of-box demo.")
 
 
 class RecordStart(BaseModel):
@@ -76,6 +121,8 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
                 pass
             if engine.recorder.active:
                 engine.recorder.stop()
+            if engine.archive is not None:
+                engine.archive.close()
             if engine.status["mode"] == "live":
                 engine.save_room()
 
@@ -89,13 +136,20 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
 
     def recording(name: str) -> Path:
         # only a file that the listing itself would show; never a path from the client
-        for p in rec_dir.glob("*.bin"):
+        for p in [*rec_dir.glob("*.bin"), *(engine.archive.segments() if engine.archive else [])]:
             if p.name == name:
                 return p
         raise HTTPException(404, "no such recording")
 
     def active_recording() -> str | None:
         return engine.recorder.path.name if engine.recorder.active and engine.recorder.path else None
+
+    def listed(p: Path) -> dict:
+        m = read_sidecar(p)
+        dur = (m["stopped_unix"] - m["started_unix"]) if "stopped_unix" in m else None
+        return {"name": p.name, "bytes": p.stat().st_size, "label": m.get("label"), "note": m.get("note"),
+                "started_unix": m.get("started_unix"), "seconds": round(dur, 1) if dur else None,
+                "frames": m.get("frames"), "profile": m.get("profile_name", "presence_5hz"), "has_sidecar": bool(m)}
 
     @app.get("/")
     async def index() -> FileResponse:
@@ -132,6 +186,11 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
             f"radarscope_stream_errors_total {c['stream_errors']}",
             "# HELP radarscope_recording 1 while a recording runs.", "# TYPE radarscope_recording gauge",
             f"radarscope_recording {int(engine.recorder.active)}",
+            "# HELP radarscope_archive_writing 1 while the continuous archive writes a segment.", "# TYPE radarscope_archive_writing gauge",
+            f"radarscope_archive_writing {int(bool(engine.archive and engine.archive.path))}",
+            "# HELP radarscope_archive_removed_total Segments removed by the retention limits.",
+            "# TYPE radarscope_archive_removed_total counter",
+            f"radarscope_archive_removed_total {engine.archive.removed if engine.archive else 0}",
             "# HELP radarscope_scene 1 for the scene the classifier reports on the live sensor.", "# TYPE radarscope_scene gauge",
         ]
         now = last.scene if last and live and st["up"] else None
@@ -165,9 +224,10 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
             "profiles": [{"name": n, "title": PACKAGED.get(n, n)} for n in engine.profiles],
             "profile": {"name": name, "text": prof.text, "range_bin_m": round(prof.range_bin_m, 4),
                         "frame_period_s": prof.frame_period_s, "n_range_bins": prof.n_range_bins,
-                        "max_range_m": round(prof.range_bin_m * prof.n_range_bins, 2)},
+                        "max_range_m": round(prof.range_bin_m * prof.n_range_bins, 2), "derived": prof.derived()},
             "settings": asdict(engine.settings),
             "recording_dir": str(rec_dir),
+            "archive": await asyncio.to_thread(engine.archive.info) if engine.archive else {"enabled": False},
         }
 
     @app.post("/api/live", dependencies=[Depends(writer)])
@@ -201,13 +261,21 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
         for p in sorted(rec_dir.glob("*.bin"), reverse=True):
             if p.name == active:
                 continue
-            m = read_sidecar(p)
-            dur = (m["stopped_unix"] - m["started_unix"]) if "stopped_unix" in m else None
-            out.append({"name": p.name, "bytes": p.stat().st_size, "label": m.get("label"), "note": m.get("note"),
-                        "started_unix": m.get("started_unix"), "seconds": round(dur, 1) if dur else None,
-                        "frames": m.get("frames"), "profile": m.get("profile_name", "presence_5hz"),
-                        "has_sidecar": bool(m)})
+            out.append(listed(p))
         return out
+
+    @app.get("/api/archive")
+    async def archive(limit: int = 48) -> dict:
+        """The continuous archive: its limits, its size and the newest closed segments."""
+        arc = engine.archive
+        if arc is None:
+            return {"enabled": False, "segments": 0, "bytes": 0, "items": []}
+
+        def read() -> dict:
+            closed = [p for p in arc.segments() if p != arc.path]
+            return {**arc.info(), "items": [listed(p) for p in reversed(closed[-max(0, min(limit, 1000)):] if limit else [])]}
+
+        return await asyncio.to_thread(read)
 
     @app.get("/api/recordings/{name}/analysis")
     async def analysis(name: str) -> dict:
@@ -229,7 +297,7 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
     @app.delete("/api/recordings/{name}", dependencies=[Depends(writer)])
     async def delete(name: str) -> dict:
         p = recording(name)
-        if p.name == active_recording():
+        if p.name == active_recording() or (engine.archive is not None and p == engine.archive.path):
             raise HTTPException(409, "this recording is running")
         if engine.status["mode"] == "replay" and engine.status["replay_file"] == p.name:
             raise HTTPException(409, "this recording is playing; go back to the live sensor first")
@@ -257,6 +325,160 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
         if not engine.annotations.remove(item_id):
             raise HTTPException(404, "no such name")
         return {"deleted": item_id}
+
+    # -- the 3D scan of the room and the radar's pose in it -----------------------------------
+
+    @app.get("/api/scene")
+    async def scene_info() -> dict:
+        return engine.scene.info()
+
+    @app.get("/api/scene/mesh")
+    async def scene_mesh() -> Response:
+        if engine.scene.mesh is None:
+            raise HTTPException(404, "no scan is stored; run `radarscope scan <file>` on the service host")
+        body = await asyncio.to_thread(engine.scene.mesh_json)
+        return Response(body, media_type="application/json", headers={"cache-control": "no-cache"})
+
+    @app.put("/api/scene/pose", dependencies=[Depends(writer)])
+    async def scene_pose(body: PoseModel) -> dict:
+        engine.scene.set_pose(Pose(**body.model_dump()))
+        return engine.scene.info()["pose"]
+
+    # -- service API v1: send a configuration, receive a stream -------------------------------
+
+    def problem(status: int, title: str, detail: str, **extra: object) -> JSONResponse:
+        """RFC 9457 problem details."""
+        return JSONResponse({"type": "about:blank", "title": title, "status": status, "detail": detail, **extra},
+                            status_code=status, media_type="application/problem+json")
+
+    def resolve(body: ConfigRequest) -> tuple[str, Profile, dict, list[str]]:
+        """The (name, profile, origin, notes) a request means. Raises ProfileError with every reason."""
+        given = [k for k in ("profile", "spec", "cfg") if getattr(body, k) is not None]
+        if len(given) != 1:
+            raise ProfileError("give exactly one of: profile (a packaged name), spec (what you need), cfg (raw radar commands)")
+        if body.profile is not None:
+            if body.profile not in PACKAGED:
+                raise ProfileError(f"no packaged profile {body.profile!r}; known: {sorted(PACKAGED)}")
+            return body.profile, engine.profiles[body.profile], {"origin": "packaged", "title": PACKAGED[body.profile]}, []
+        if body.spec is not None:
+            spec = Spec(**body.spec.model_dump())
+            prof, notes = design(spec)
+            return "designed", prof, {"origin": "designed", "title": "Designed from a request", "spec": asdict(spec), "notes": notes}, notes
+        return "raw", parse_profile(body.cfg or ""), {"origin": "raw", "title": "Raw commands from a client"}, []
+
+    def described(name: str, prof: Profile, origin: dict) -> dict:
+        return {"id": prof.config_id, "name": name, **origin, "cfg": prof.text, "derived": prof.derived()}
+
+    @app.get("/api/v1/capabilities")
+    async def capabilities() -> dict:
+        return {
+            "service": "radarscope", "version": __version__, "api": "v1",
+            "device": {"sensor": "TI IWR6843 (out-of-box demo, mmWave SDK 3.5)", "band_ghz": [60, 64], "tx": 3, "rx": 4,
+                       "finest_range_bin_m": 0.044, "max_adc_msps": 12.5, "field_of_view_deg": {"azimuth": 120, "elevation": 80},
+                       "angular_resolution_deg": {"azimuth": 15, "elevation": 58}, "uart_bytes_per_s": 92160},
+            "spec": {"defaults": asdict(Spec()), "fields": SpecModel.model_json_schema()["properties"]},
+            "profiles": [{"name": n, "title": t, "derived": engine.profiles[n].derived()} for n, t in PACKAGED.items()],
+            "events": {"types": list(TYPES), "default_types": sorted(parse_types(None)), "envelope": "CloudEvents 1.0, structured JSON",
+                       "transports": {"sse": "/api/v1/events", "websocket": "/api/v1/ws"}, "description": "/api/v1/asyncapi.json"},
+            "labels": {"scenes": list(SCENES),
+                       "people": "tracks that are not shadows + still targets and parked places that no track is near; "
+                                 "not validated against a head count",
+                       "repeat_per_min": "rate of a repeating slow motion; a candidate for breathing, not confirmed"},
+            "token_required": bool(token),
+        }
+
+    @app.get("/api/v1/config")
+    async def config_get() -> JSONResponse:
+        cfg = engine.config()
+        return JSONResponse(cfg, headers={"etag": f'"{cfg["id"]}"'})
+
+    @app.post("/api/v1/config/validate")
+    async def config_validate(body: ConfigRequest) -> dict:
+        """Check a configuration without touching the radar. Always answers 200."""
+        try:
+            name, prof, origin, notes = resolve(body)
+        except ProfileError as e:
+            return {"valid": False, "problems": str(e).split("; "), "notes": [], "config": None}
+        return {"valid": True, "problems": [], "notes": notes, "config": described(name, prof, origin)}
+
+    @app.put("/api/v1/config", dependencies=[Depends(writer)])
+    async def config_put(body: ConfigRequest, if_match: str | None = Header(default=None)) -> JSONResponse:
+        """Apply a configuration. The sensor restarts (about 3 s); the stream stays open and sends a new config event."""
+        if if_match is not None and if_match.strip('"') != engine.config()["id"]:
+            return problem(412, "Precondition failed", "the configuration changed since you read it; read it again")
+        if engine.recorder.active:
+            return problem(409, "Recording in progress", "stop the recording before you change the configuration")
+        try:
+            name, prof, origin, _ = resolve(body)
+        except ProfileError as e:
+            return problem(422, "Configuration refused", "the radar would not run this configuration", problems=str(e).split("; "))
+        engine.apply_profile(name, prof, origin)
+        return JSONResponse(described(name, prof, origin), status_code=202, headers={"etag": f'"{prof.config_id}"'})
+
+    @app.get("/api/v1/labels")
+    async def labels_get() -> JSONResponse:
+        """The newest labels event, for a client that polls."""
+        ev = engine.bus.latest("labels")
+        return JSONResponse(ev) if ev else problem(503, "No labels yet", "no frame was classified since the service started")
+
+    @app.get("/api/v1/asyncapi.json")
+    async def asyncapi_doc() -> dict:
+        return asyncapi.document()
+
+    @app.get("/api/v1/stats")
+    async def stats() -> dict:
+        last = engine.last
+        return {"events": {"sequence": engine.bus.sequence, "emitted": engine.bus.emitted, "dropped": engine.bus.dropped,
+                           "subscribers": len(engine.bus.subscribers)},
+                "service_latency": engine.latency.summary(), "radar": last.radar if last else None,
+                "budget_ms": engine.profiles[engine.status["profile"]].derived()["budget_ms"]}
+
+    def after_of(value: str | None) -> int | None:
+        return int(value) if value and value.isdigit() else None
+
+    @app.get("/api/v1/events")
+    async def events(types: str | None = None, after: str | None = None,
+                     last_event_id: str | None = Header(default=None)) -> Response:
+        """Server-Sent Events. ``event`` is the short type, ``id`` the sequence, ``data`` the CloudEvent."""
+        try:
+            want = parse_types(types)
+        except ValueError as e:
+            return problem(400, "Unknown event type", str(e))
+
+        async def gen() -> AsyncIterator[str]:
+            sub = engine.bus.subscribe(want, after_of(last_event_id or after))
+            try:
+                yield "retry: 2000\n\n"
+                while True:
+                    try:
+                        ev = await asyncio.wait_for(sub.queue.get(), 10.0)
+                    except TimeoutError:
+                        yield ": keep-alive\n\n"  # proxies close a silent connection
+                        continue
+                    kind = ev["type"].split(".")[2]
+                    yield f"id: {ev['sequence']}\nevent: {kind}\ndata: {json.dumps(ev, separators=(',', ':'))}\n\n"
+            finally:
+                engine.bus.unsubscribe(sub)
+
+        return StreamingResponse(gen(), media_type="text/event-stream",
+                                 headers={"cache-control": "no-cache", "x-accel-buffering": "no"})
+
+    @app.websocket("/api/v1/ws")
+    async def ws_v1(sock: WebSocket) -> None:
+        try:
+            want = parse_types(sock.query_params.get("types"))
+        except ValueError as e:
+            await sock.close(code=1008, reason=str(e)[:120])
+            return
+        await sock.accept()
+        sub = engine.bus.subscribe(want, after_of(sock.query_params.get("after")))
+        try:
+            while True:
+                await sock.send_text(json.dumps(await sub.queue.get(), separators=(",", ":")))
+        except WebSocketDisconnect:
+            pass
+        finally:
+            engine.bus.unsubscribe(sub)
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket) -> None:

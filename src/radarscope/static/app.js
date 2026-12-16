@@ -1,5 +1,7 @@
 // radarscope single-page app. No build step: one ES module, plotly from /static/vendor.
 /* global Plotly */
+import * as svc from "/static/service.js";
+import * as scan from "/static/scene3d.js";
 
 const $ = id => document.getElementById(id);
 const css = name => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -21,9 +23,9 @@ const RGHELP = {
   range_micro: "Each column is one second, the newest on the right. Each row is a distance from the radar. Bright = slow motion (breathing band) at that distance. A person who sits still draws a level line. It is blank while somebody walks.",
 };
 const COLORMODES = {
-  state: {help: "<b class=\"c-moving\">Orange</b> dots move at walking pace (at least 0.4 m/s toward or away from the radar). Grey dots are static."},
+  state: {help: "<b class=\"c-moving\">Orange</b> dots move (toward or away from the radar). Grey dots are static."},
   height: {help: "Colour = height of the dot relative to the radar (blue low, red high). Height is rough: 58° resolution.", idx: 2, scale: "RdBu", rev: true, min: -1.5, max: 1.5, title: "height (m)"},
-  speed: {help: "Colour = speed toward (red) or away from (blue) the radar. One step is 0.81 m/s.", idx: 3, scale: "RdBu", rev: false, min: -2.5, max: 2.5, title: "radial speed (m/s)"},
+  speed: {help: "Colour = speed toward (red) or away from (blue) the radar. The speed step is in the System view.", idx: 3, scale: "RdBu", rev: false, min: -2.5, max: 2.5, title: "radial speed (m/s)"},
   snr: {help: "Colour = signal strength of the dot over the noise (dB). Brighter is a stronger return.", idx: 4, scale: "Viridis", rev: false, min: 5, max: 25, title: "signal (dB)"},
 };
 const CAMERAS = {
@@ -33,6 +35,7 @@ const CAMERAS = {
   side: {eye: {x: -2.5, y: 0.2, z: 0.2}, up: {x: 0, y: 0, z: 1}},
 };
 const PLOTCFG = {displayModeBar: false, responsive: true};
+const PRESENCE = "presence_8hz";  // the profile "back to presence" means
 const RG_SECONDS = 180;
 // Live 3D trace indices
 const T = {points: 2, moving: 3, mover: 4, still: 5, trail: 6, body: 7, room: 8, ceiling: 9, walked: 10};
@@ -123,7 +126,8 @@ const plane = (z, color, name, x0 = -3, x1 = 3, y0 = 0, y1 = 5) => ({
 
 function route() {
   const view = (location.hash.replace("#/", "") || "live").split("?")[0];
-  state.view = ["live", "room", "recordings", "system"].includes(view) ? view : "live";
+  state.view = ["live", "room", "recordings", "service", "system"].includes(view) ? view : "live";
+  svc.onRoute(state.view);
   for (const a of document.querySelectorAll("#nav a")) a.classList.toggle("on", a.dataset.view === state.view);
   for (const s of document.querySelectorAll(".view")) s.hidden = s.id !== "view-" + state.view;
   clearInterval(state.roomTimer);
@@ -259,6 +263,7 @@ function drawEvents() {
 
 function onFrame(m) {
   state.last = m; state.status = m.status;
+  svc.onFrame(m);
   if (m.ready || m.scene === "moving" || m.scene === "scan") {
     if (!state.events.length || state.events[0].scene !== m.scene) {
       const t = m.targets[0];
@@ -285,7 +290,14 @@ function onFrame(m) {
   $("scenelabel").textContent = warming(m) ? "Starting…" : SCENES[m.scene].label;
   $("scenedot").style.background = warming(m) ? css("--line") : css("--s-" + m.scene);
   $("scenetext").textContent = sceneSentence(m);
-  drawScene(m);
+  // The 3D scene is the slow picture (more so with a room scan in it). It draws after the frame is handled
+  // and always from the newest frame, so a slow draw drops old frames and never queues them.
+  // With the scan in it, one draw took about 40 ms in a browser without a graphics card: at most 4 per second then.
+  if (!state.scenePending) {
+    state.scenePending = true;
+    const wait = $("scene3d").data?.length > 11 ? Math.max(0, 250 - (performance.now() - (state.sceneDrawn || 0))) : 0;
+    setTimeout(() => { state.scenePending = false; state.sceneDrawn = performance.now(); if (state.last) drawScene(state.last); }, wait);
+  }
   if (m.maps) { drawMap(); drawBreath(); drawTargets(m); drawTimeline(); drawRadargram(); }
   if ($("showroom").checked && Date.now() - state.roomFetched > 15000) refreshRoomOverlay();
 }
@@ -420,8 +432,50 @@ function roomTraces(r) {
     text: r.annotations.map(a => a.label), textposition: "top center", textfont: {size: 13, color: css("--ink")},
     marker: {size: 6, color: css("--ink"), symbol: "x"}, name: "named places", hoverinfo: "text"});
   traces.push(frustum(4), radarMark());
+  if (scan.present() && layerOn("scan")) traces.unshift(scan.trace({ceiling: layerOn("scanceiling"), back: layerOn("scanback"), pick: true}));
+  if (state.picked) traces.push({type: "scatter3d", mode: "markers", x: [state.picked[0]], y: [state.picked[1]], z: [state.picked[2]],
+    marker: {size: 7, color: "#ff2d95", symbol: "cross"}, name: "picked point", hoverinfo: "skip"});
   return traces;
 }
+
+// A click on the scan keeps that point: its coordinates in both frames, and three things to do with it.
+function pickPoint(x, y, z) {
+  state.picked = [x, y, z];
+  const s = scan.toScan(x, y, z), f = v => v.toFixed(2), r = Math.hypot(x, y, z);
+  $("picked").hidden = false;
+  $("pickedtext").innerHTML = `<b>Picked point.</b> From the radar: ${f(x)} m sideways, ${f(y)} m away, ${f(z)} m up `
+    + `(${f(r)} m, ${(Math.atan2(x, y) * 180 / Math.PI).toFixed(1)}° sideways, ${(Math.asin(z / Math.max(r, 1e-6)) * 180 / Math.PI).toFixed(1)}° up). `
+    + `In the scan: <code>${f(s[0])}, ${f(s[1])}, ${f(s[2])}</code>`;
+  Plotly.react("room3d", roomTraces(state.room), $("room3d").layout, PLOTCFG);
+}
+
+// ---- the room scan in both 3D views ------------------------------------------
+
+const scanRanges = () => { const b = scan.bounds(); return {"scene.xaxis.range": b.x, "scene.yaxis.range": b.y, "scene.zaxis.range": b.z}; };
+
+// Live: the scan is the last trace (index 11), added and removed as a whole.
+function syncLiveScan() {
+  const el = $("scene3d"); if (!el.data) return;
+  if (el.data.length > 11) Plotly.deleteTraces(el, [11]);
+  if (scan.present() && $("showscan").checked) { Plotly.addTraces(el, [scan.trace({opacity: 1})]); Plotly.relayout(el, scanRanges()); }
+}
+
+function syncScan() {
+  const has = scan.present();
+  for (const e of document.querySelectorAll(".scanonly")) e.hidden = !has;
+  $("showscanbox").hidden = !has;
+  if (!has) return;
+  // The floor image is a flat sheet at the radar's height and hides the scan under it: off at first, once.
+  if (!state.scanSeen) { state.scanSeen = true; document.querySelector('#roomlayers input[data-layer="image"]').checked = false; }
+  const p = scan.pose();
+  for (const i of document.querySelectorAll("#scanpose [data-pose]")) { if (i.type === "checkbox") i.checked = p[i.dataset.pose]; else if (document.activeElement !== i) i.value = p[i.dataset.pose]; }
+  const s = scan.info();
+  $("poseinfo").textContent = `${s.source}: ${s.vertices.toLocaleString()} points in ${(s.cell_m * 100).toFixed(0)} cm cells`;
+  syncLiveScan();
+  if (state.view === "room" && state.room) Plotly.react("room3d", roomTraces(state.room), {...$("room3d").layout, ...unflat(scanRanges())}, PLOTCFG);
+}
+const unflat = r => ({scene: {...$("room3d").layout.scene, xaxis: {...$("room3d").layout.scene.xaxis, range: r["scene.xaxis.range"]},
+  yaxis: {...$("room3d").layout.scene.yaxis, range: r["scene.yaxis.range"]}, zaxis: {...$("room3d").layout.scene.zaxis, range: r["scene.zaxis.range"]}}});
 
 async function loadRoom() {
   let r;
@@ -437,11 +491,13 @@ async function loadRoom() {
     : "";
   const cam = $("room3d").layout?.scene?.camera;
   const sc = scene3d([-3.5, 3.5], [-2, 2.4]); if (cam) sc.camera = cam;
+  if (scan.present() && layerOn("scan")) { const b = scan.bounds(); sc.xaxis.range = b.x; sc.yaxis.range = b.y; sc.zaxis.range = b.z; }
   await Plotly.react("room3d", roomTraces(r), layoutBase({margin: {l: 0, r: 0, t: 0, b: 0}, uirevision: "room", legend: {x: 0, y: 1, font: {size: 11}, bgcolor: "rgba(0,0,0,0)"}, scene: sc}), PLOTCFG);
   if (!$("room3d").dataset.bound) {
     $("room3d").dataset.bound = "1";
     $("room3d").on("plotly_click", act(async ev => {
       const pt = ev.points && ev.points[0];
+      if (pt && pt.data.meta === "scan") { pickPoint(pt.x, pt.y, pt.z); return; }
       if (!pt || pt.data.meta !== "reflectors") return;
       const [x, y, z] = pt.customdata;
       const label = await ask({title: "Name this place", text: `The reflector ${Math.hypot(x, y, z).toFixed(2)} m from the radar. Give it the name of the thing you know is there, for example "couch" or "back wall".`, ok: "Save name", input: "text"});
@@ -460,9 +516,30 @@ async function loadRoom() {
 // ---- recordings view ---------------------------------------------------------
 
 const fmtTime = u => u ? new Date(u * 1000).toLocaleString([], {dateStyle: "medium", timeStyle: "short"}) : "unknown";
-const fmtBytes = b => b > 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " kB";
+const fmtBytes = b => b > 1e9 ? (b / 1e9).toFixed(2) + " GB" : b > 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.round(b / 1e3) + " kB";
+const fmtLen = s => !s ? "–" : s >= 120 ? Math.round(s / 60) + " min" : s + " s";
+
+async function loadArchive() {
+  const a = await api("/api/archive").catch(e => { toast(e.message, true); return null; });
+  if (!a) return;
+  if (!a.enabled) { $("arcstate").textContent = "Off. The service keeps a frame only while a recording runs. Set [archive] enabled = true in the service config to keep every frame."; $("arclist").innerHTML = ""; return; }
+  $("arcstate").innerHTML = `The service stores every frame of the live sensor, one file per ${a.segment_minutes} minutes: ${a.segments} files, ${fmtBytes(a.bytes)}.
+    It removes the oldest files when the archive is older than ${a.max_days} days, larger than ${a.max_gb} GB, or when the disk has less than ${a.min_free_gb} GB free
+    (now ${fmtBytes(a.free_bytes ?? 0)} free, ${a.removed} files removed since the service started).
+    ${a.writing ? `It writes <b>${esc(a.writing)}</b> now.` : "It writes no file now."} ${a.error ? `<b>Last write error: ${esc(a.error)}</b>` : ""}`;
+  $("arclist").innerHTML = !a.items.length ? `<div class="empty">No closed file yet. The first file closes at the next full segment.</div>` :
+    "<table><tr><th>Started</th><th>Length</th><th>Frames</th><th>Profile</th><th>Size</th><th></th></tr>" +
+    a.items.map(r => `<tr><td class="num">${fmtTime(r.started_unix)}</td><td class="num">${fmtLen(r.seconds)}</td><td class="num">${r.frames ?? "–"}</td>
+      <td>${esc(r.profile)}</td><td class="num">${fmtBytes(r.bytes)}</td>
+      <td class="num"><button class="small" data-act="analyze" data-name="${esc(r.name)}">Summary</button>
+        <button class="small ghost" data-act="replay" data-name="${esc(r.name)}">Replay</button>
+        <a href="/api/recordings/${encodeURIComponent(r.name)}/file"><button class="small ghost">Download</button></a>
+        <button class="small danger" data-act="delete" data-name="${esc(r.name)}" data-label="${esc(r.name)}">Delete</button></td></tr>`).join("") +
+    `</table>${a.segments - (a.writing ? 1 : 0) > a.items.length ? `<p class="help">The newest ${a.items.length} files. All files are in ${esc(a.dir)} on the radar host.</p>` : ""}`;
+}
 
 async function loadRecordings() {
+  loadArchive();
   const list = await api("/api/recordings").catch(e => { toast(e.message, true); return []; });
   if (!list.length) { $("reclist").innerHTML = `<div class="empty">No recording yet. Give a label above and start one.</div>`; return; }
   $("reclist").innerHTML = "<table><tr><th>Label</th><th>Started</th><th>Length</th><th>Frames</th><th>Profile</th><th>Size</th><th></th></tr>" +
@@ -501,10 +578,14 @@ async function loadSystem() {
     ["Lost frames", state.last ? state.last.lost_frames : "–"], ["Damaged packets", st.bad_packets], ["Last error", esc(st.error || "none")],
     ["Frames since service start", s.counters.frames], ["Stream starts / errors", `${s.counters.stream_starts} / ${s.counters.stream_errors}`],
     ["Service version", esc(s.version)], ["Changes need a token", s.token_required ? "yes" : "no"],
-    ["Recordings folder", esc(s.recording_dir)], ["Recording now", esc(st.recording || "no")]]);
+    ["Recordings folder", esc(s.recording_dir)], ["Recording now", esc(st.recording || "no")],
+    ["Continuous archive", s.archive.enabled ? `${s.archive.segments} files, ${fmtBytes(s.archive.bytes)}, limits ${s.archive.max_days} days / ${s.archive.max_gb} GB${s.archive.error ? ", write error: " + esc(s.archive.error) : ""}` : "off"]]);
   $("profilesel").innerHTML = s.profiles.map(p => `<option value="${esc(p.name)}" ${p.name === s.profile.name ? "selected" : ""}>${esc(p.title)}</option>`).join("");
   $("sysprofile").innerHTML = kv([["Running", esc(s.profile.name)], ["Distance resolution", (s.profile.range_bin_m * 100).toFixed(1) + " cm"],
-    ["Frame period", s.profile.frame_period_s * 1000 + " ms"], ["Maximum distance", s.profile.max_range_m + " m"], ["Speed step", "0.81 m/s (one Doppler bin)"]]);
+    ["Frame period", s.profile.frame_period_s * 1000 + " ms"], ["Maximum distance", s.profile.max_range_m + " m"], ["Speed step", s.profile.derived.speed_bin_ms.toFixed(2) + " m/s (one Doppler bin)"],
+    ["Fastest speed", "±" + s.profile.derived.max_speed_ms + " m/s"],
+    ["One frame on the radar", `${s.profile.derived.budget_ms.chirps} ms chirps + ${s.profile.derived.budget_ms.processing} ms processing + up to ${s.profile.derived.budget_ms.uart} ms UART`],
+    ["Radar now", state.last?.radar ? `${state.last.radar.temp_c} °C, ${state.last.radar.uart_ms} ms UART, ${state.last.radar.slack_ms} ms free per frame` : "–"]]);
   $("profiletext").textContent = s.profile.text;
   const c = s.settings;
   $("sysrules").innerHTML = "<table><tr><th>Scene</th><th>Rule</th></tr>" + [
@@ -532,7 +613,8 @@ function connect() {
       const first = !state.hello;
       state.hello = m; state.status = m.status; state.trail = []; state.maps = {}; state.breath = null; state.last = null;
       state.rg = {range_activity: [], range_micro: []};
-      if (first) { initLive(); refreshRoomOverlay(); }
+      svc.onHello(m);
+      if (first) { initLive(); refreshRoomOverlay(); scan.load().catch(() => {}); }
       renderStatus();
       if (state.view === "system") loadSystem();
     } else if (m.type === "frame") onFrame(m);
@@ -555,14 +637,46 @@ function segmented(el, attr, fn) {
 addEventListener("hashchange", route);
 $("quickrec").onclick = act(() => toggleRecord($("reclabel").value || "quick", $("recnote").value));
 $("recform").onsubmit = act(() => toggleRecord($("reclabel").value, $("recnote").value));
-$("backlive").onclick = act(() => api("/api/live", {method: "POST", body: {profile: "presence_5hz"}}));
+svc.initService({api, toast, act, token: token.get});
+scan.onChange(syncScan);
+$("showscan").onchange = syncLiveScan;
+$("scanpose").oninput = ev => {
+  const k = ev.target.dataset.pose; if (!k) return;
+  const v = ev.target.type === "checkbox" ? ev.target.checked : parseFloat(ev.target.value);
+  if (typeof v === "number" && !Number.isFinite(v)) return;
+  $("posesave").disabled = false;
+  scan.setPose({...scan.pose(), [k]: v});
+};
+$("pickcopy").onclick = act(async () => {
+  const [x, y, z] = state.picked, s = scan.toScan(x, y, z);
+  await navigator.clipboard.writeText(JSON.stringify({radar: {x: +x.toFixed(3), y: +y.toFixed(3), z: +z.toFixed(3)}, scan: {x: +s[0].toFixed(3), y: +s[1].toFixed(3), z: +s[2].toFixed(3)}}));
+  toast("Coordinates copied.");
+});
+$("pickname").onclick = act(async () => {
+  const label = await ask({title: "Name this place", text: "The name shows in the Room view at the picked point.", ok: "Save name", input: "text"});
+  if (!label) return;
+  const [x, y, z] = state.picked;
+  await api("/api/room/annotations", {method: "POST", body: {label, x: +x.toFixed(2), y: +y.toFixed(2), z: +z.toFixed(2)}});
+  toast(`Named "${label}".`); loadRoom();
+});
+$("pickradar").onclick = () => {
+  const [x, y, z] = state.picked, s = scan.toScan(x, y, z);
+  state.picked = null; $("picked").hidden = true; $("posesave").disabled = false;
+  scan.setPose({...scan.pose(), x: +s[0].toFixed(2), y: +s[1].toFixed(2), z: +s[2].toFixed(2)});
+  toast("The radar is now at the picked point. Check the picture, then save the pose.");
+};
+$("posesave").onclick = act(async () => {
+  await api("/api/scene/pose", {method: "PUT", body: scan.pose()});
+  $("posesave").disabled = true; toast("Pose saved. Every viewer sees it after a reload.");
+});
+$("backlive").onclick = act(() => api("/api/live", {method: "POST", body: {profile: PRESENCE}}));
 $("recrefresh").onclick = act(loadRecordings);
 $("roomreset").onclick = act(async () => {
   const yes = await ask({title: "Reset the room model?", text: "Everything the radar collected about the room in this profile is removed. The names you gave stay.", ok: "Reset", danger: true});
   if (!yes) return;
   await api("/api/room/reset", {method: "POST"}); toast("Room model reset."); loadRoom();
 });
-$("roomscan").onclick = act(() => useProfile(state.status.profile === "room_scan" ? "presence_5hz" : "room_scan"));
+$("roomscan").onclick = act(() => useProfile(state.status.profile === "room_scan" ? PRESENCE : "room_scan"));
 $("profileapply").onclick = act(() => useProfile($("profilesel").value));
 $("colormode").onchange = ev => { setColorMode(ev.target.value); if (state.last) drawScene(state.last); };
 $("showroom").onchange = () => refreshRoomOverlay();
@@ -575,7 +689,7 @@ $("roomnames").onclick = act(async ev => {
   await api(`/api/room/annotations/${b.dataset.unname}`, {method: "DELETE"});
   toast(`Removed the name "${b.dataset.label}".`); loadRoom();
 });
-$("reclist").onclick = act(async ev => {
+$("reclist").onclick = $("arclist").onclick = act(async ev => {
   const b = ev.target.closest("button[data-act]"); if (!b) return;
   const name = encodeURIComponent(b.dataset.name);
   if (b.dataset.act === "analyze") { $("analysis").innerHTML = `<div class="card muted">Reading the recording…</div>`; renderAnalysis(await api(`/api/recordings/${name}/analysis`)); }

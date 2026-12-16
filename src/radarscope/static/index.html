@@ -13,6 +13,7 @@
   <a href="#/live" data-view="live"><span class="ico">◉</span><span>Live</span></a>
   <a href="#/room" data-view="room"><span class="ico">▦</span><span>Room</span></a>
   <a href="#/recordings" data-view="recordings"><span class="ico">●</span><span>Recordings</span></a>
+  <a href="#/service" data-view="service"><span class="ico">⇄</span><span>Service</span></a>
   <a href="#/system" data-view="system"><span class="ico">⚙</span><span>System</span></a>
   <div class="navfoot muted" id="version"></div>
 </nav>
@@ -21,6 +22,7 @@
   <header id="top">
     <div id="conn" class="pill down" role="status">Connecting…</div>
     <div id="streaminfo" class="muted"></div>
+    <div id="latency" class="pill live" hidden></div>
     <div class="spacer"></div>
     <button id="backlive" class="ghost" hidden>Back to live sensor</button>
     <button id="quickrec" title="Start or stop a recording (key R)">● Record</button>
@@ -31,11 +33,25 @@
     <!-- LIVE ------------------------------------------------------------------>
     <section id="view-live" class="view">
       <div class="hero card">
-        <div class="scene"><span id="scenedot" class="dot"></span><span id="scenelabel">Waiting for the radar…</span></div>
+        <div class="scene"><span id="scenedot" class="dot"></span><span id="scenelabel">Waiting for the radar…</span>
+          <span class="spacer"></span><span class="peoplebox" title="Tracks of moving bodies, plus still targets and places where a track ended that no track is near. Not checked against a head count."><b id="people">–</b><small>people (estimate)</small></span></div>
         <div id="scenetext" class="muted"></div>
         <div class="timeline">
           <canvas id="timeline" height="22"></canvas>
           <div class="legend" id="timelinelegend"></div>
+        </div>
+      </div>
+      <div class="grid2 even">
+        <div class="card">
+          <h2>Tracks</h2>
+          <p class="help">Top view, the radar at the bottom. A filled dot is a moving body with its number, its speed, its path of the last 30 s and a line that shows where it goes in the next second. A ring is a still target. A dashed ring is a place where somebody stopped. A faint dot marked "echo" is a second path of the same body and is not counted.</p>
+          <canvas id="trackmap" class="canvas mid"></canvas>
+          <div id="trackxy" class="muted small">Move the mouse over the map to read a position.</div>
+        </div>
+        <div class="card">
+          <h2>Speed over time</h2>
+          <p class="help" id="waterhelp"></p>
+          <canvas id="water" class="canvas mid"></canvas>
         </div>
       </div>
       <div class="grid2">
@@ -53,6 +69,7 @@
               </select>
             </label>
             <label class="check"><input type="checkbox" id="showroom" checked> Room</label>
+            <label class="check" id="showscanbox" hidden><input type="checkbox" id="showscan" checked> Scan</label>
             <div class="seg" data-cam="scene3d"><button data-eye="persp" class="on">3D</button><button data-eye="top">Top</button><button data-eye="radar">From radar</button><button data-eye="side">Side</button></div>
           </div>
           <p class="help" id="scenehelp"></p>
@@ -106,6 +123,9 @@
         <p class="help">The model grows while the radar runs and it is kept when the service restarts. One fixed radar measures distance sharply (4.4 cm) and direction coarsely (15° sideways, 58° in height). So this is a map of <i>where things are in distance</i>, not a picture of their shape.</p>
         <div class="stats" id="roomstats"></div>
         <div class="row wrap layers" id="roomlayers">
+          <label class="check scanonly" hidden><input type="checkbox" data-layer="scan" checked> Room scan</label>
+          <label class="check scanonly" hidden><input type="checkbox" data-layer="scanceiling"> its ceiling</label>
+          <label class="check scanonly" hidden><input type="checkbox" data-layer="scanback"> the wall behind the radar</label>
           <label class="check"><input type="checkbox" data-layer="image" checked> Floor image</label>
           <label class="check"><input type="checkbox" data-layer="reflectors" checked> Reflectors</label>
           <label class="check"><input type="checkbox" data-layer="cells"> Resolution cells</label>
@@ -117,6 +137,24 @@
           <div class="seg" data-cam="room3d"><button data-eye="persp" class="on">3D</button><button data-eye="top">Top</button><button data-eye="radar">From radar</button><button data-eye="side">Side</button></div>
         </div>
         <div id="room3d" class="plot xtall"></div>
+        <div id="picked" class="posebox" hidden>
+          <div class="row wrap"><span id="pickedtext"></span><div class="spacer"></div>
+            <button id="pickcopy" class="small ghost">Copy</button><button id="pickname" class="small ghost">Name it</button>
+            <button id="pickradar" class="small ghost" title="Move the radar of the pose to this point of the scan">The radar is here</button></div>
+        </div>
+        <div id="scanpose" class="scanonly posebox" hidden>
+          <div class="row wrap">
+            <b>Radar in the scan</b>
+            <label class="inline">x <input type="number" step="0.05" data-pose="x"></label>
+            <label class="inline">y <input type="number" step="0.05" data-pose="y"></label>
+            <label class="inline">height <input type="number" step="0.05" data-pose="z"></label>
+            <label class="inline">turn ° <input type="number" step="1" data-pose="yaw_deg"></label>
+            <label class="check"><input type="checkbox" data-pose="mirror"> swap left and right</label>
+            <button id="posesave" class="small" disabled>Save pose</button>
+            <span id="poseinfo" class="muted"></span>
+          </div>
+          <p class="help">The scan is the picture of the room. The radar data is drawn in it at this pose (metres, in the scan's own axes). Move the radar until the steady reflectors lie on walls and furniture: distance is the sharp quantity (4.4 cm), direction is coarse. The picture moves as you type. An automatic fit was tried and was not decisive, so the pose is set by hand.</p>
+        </div>
         <div id="roomfind" class="finding"></div>
         <details open><summary>What each layer is</summary>
           <ul class="plain">
@@ -150,6 +188,52 @@
         <div class="row"><h2>Recordings</h2><div class="spacer"></div><button id="recrefresh" class="ghost">Refresh</button></div>
         <div id="reclist" class="tablewrap"></div>
         <div id="analysis"></div>
+      </div>
+      <div class="card">
+        <h2>Continuous archive</h2>
+        <p id="arcstate" class="help"></p>
+        <div id="arclist" class="tablewrap"></div>
+      </div>
+    </section>
+
+    <!-- SERVICE --------------------------------------------------------------->
+    <section id="view-service" class="view" hidden>
+      <div class="card">
+        <div class="row wrap"><h2>Radar as a service</h2><div class="spacer"></div><span id="svcrunning" class="muted"></span></div>
+        <p class="help">Say what you need. The service picks the chirp, checks that the radar can run it, and applies it. The event stream stays open across a change: a <code>config</code> event marks the boundary, and every later event carries its <code>config_id</code>.</p>
+        <div class="row wrap"><span class="muted">Ready-made:</span><span id="svcpresets" class="row wrap"></span></div>
+      </div>
+      <div class="grid2 even">
+        <div class="card">
+          <div class="row"><h2>1 · What you need</h2><div class="spacer"></div><button id="svcreset" class="ghost small">Defaults</button></div>
+          <div id="svcform" class="designer"></div>
+          <details><summary>Radar commands (edit them to send a raw configuration)</summary>
+            <textarea id="svcraw" spellcheck="false" rows="14"></textarea></details>
+        </div>
+        <div class="card">
+          <h2>2 · What you get</h2>
+          <p class="help">Checked as you move a control. Nothing is sent to the radar until you apply.</p>
+          <div id="svcresult"></div>
+          <div class="row end"><button id="svcapply" disabled>Apply to the radar</button></div>
+          <details><summary>The same request from a terminal</summary><pre id="svccurl"></pre></details>
+        </div>
+      </div>
+      <div class="card">
+        <div class="row wrap"><h2>3 · The stream</h2><span id="svcstate" class="muted"></span><div class="spacer"></div>
+          <span id="svctypes" class="row wrap">
+            <label class="check"><input type="checkbox" value="labels" checked> labels</label>
+            <label class="check"><input type="checkbox" value="config" checked> config</label>
+            <label class="check"><input type="checkbox" value="status" checked> status</label>
+            <label class="check"><input type="checkbox" value="frame"> frame</label>
+          </span>
+          <button id="svcpause" class="ghost small">Pause</button></div>
+        <p class="help">This table reads <code>/api/v1/events</code>, the endpoint your own client uses. Each event is a CloudEvent with a sequence number that grows by one: a gap means lost events, and a client that reconnects with its last sequence gets what it missed.</p>
+        <div class="stats" id="svcrates"></div>
+        <div class="grid2 even">
+          <div id="svcevents" class="tablewrap scrolly"></div>
+          <div><h2 class="sub0">Newest labels</h2><pre id="svclabels" class="scrolly">Waiting for the first labels event…</pre></div>
+        </div>
+        <details open><summary>Read it from your own code</summary><div id="svcurls"></div></details>
       </div>
     </section>
 

@@ -24,10 +24,177 @@ def test_packaged_profile_numbers(profile):
 
 
 def test_profile_refuses_periods_that_halt_or_overrun(profile):
-    with pytest.raises(ProfileError, match="halted"):
+    with pytest.raises(ProfileError, match="below 33"):
         parse_profile(profile.text.replace("frameCfg 0 2 32 0 200 1 0", "frameCfg 0 2 32 0 20 1 0"))
-    with pytest.raises(ProfileError, match="UART"):
+    with pytest.raises(ProfileError, match="halts the radar"):
         parse_profile(profile.text.replace("frameCfg 0 2 32 0 200 1 0", "frameCfg 0 2 32 0 100 1 0"))
+    # the profile that halted the board on 2026-12-14: 19 ms chirps + 7 ms processing + 46 ms UART in 62.5 ms
+    fine = packaged_profiles()["presence_8hz"]
+    with pytest.raises(ProfileError, match="halts the radar"):
+        parse_profile(fine.text.replace("frameCfg 0 2 64 0 125 1 0", "frameCfg 0 2 64 0 62.5 1 0")
+                      .replace("guiMonitor -1 1", "guiMonitor -1 0"))
+    with pytest.raises(ProfileError, match="radar cube"):
+        parse_profile(profile.text.replace("frameCfg 0 2 32 0 200 1 0", "frameCfg 0 2 64 0 200 1 0"))
+
+
+def test_fine_profile_numbers_and_every_packaged_profile_fits_its_frame():
+    profiles = packaged_profiles()
+    fine = profiles["presence_8hz"]
+    assert fine.n_range_bins == 128 and fine.n_doppler == 64
+    assert fine.speed_bin_ms == pytest.approx(0.1255, abs=1e-3)  # the demo reported points at 0.126 m/s steps
+    assert fine.still_capable and not profiles["doppler_3hz"].still_capable and not profiles["low_latency"].still_capable
+    for p in profiles.values():
+        assert p.derived()["budget_ms"]["load"] <= 0.9
+
+
+def test_designer_meets_a_request_and_explains_a_refusal():
+    from radarscope.designer import Spec, design
+
+    prof, notes = design(Spec())
+    d = prof.derived()
+    assert d["range_bins"] == 128 and d["speed_bins"] == 64 and d["frame_rate_hz"] == 8.0 and notes == []
+    assert d["max_speed_ms"] == pytest.approx(4.0, abs=0.1)
+    far, notes = design(Spec(max_range_m=9.0, range_resolution_m=0.1, frame_rate_hz=4, speed_resolution_ms=0.25))
+    assert far.derived()["usable_range_m"] >= 9.0 and far.derived()["range_bin_m"] == pytest.approx(0.1, abs=0.01)
+    with pytest.raises(ProfileError, match="halts the radar"):
+        design(Spec(frame_rate_hz=20))  # the heatmap does not fit a 50 ms period
+    with pytest.raises(ProfileError, match="range resolution"):
+        design(Spec(max_range_m=15))
+    fast, _ = design(Spec(frame_rate_hz=16, azimuth_heatmap=False, speed_resolution_ms=0.25, clutter_removal="firmware"))
+    assert not fast.still_capable and fast.derived()["labels"]["tracks"]
+
+
+def test_scene_decimates_keeps_a_pose_and_serves_the_mesh(profile, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from radarscope.scene import Pose, Scene, decimate, fit_pose, vertex_normals
+    from radarscope.server import create_app
+
+    # a wall of 2 m x 2 m at y = 3, as a grid of 1 cm triangles
+    g = np.arange(0, 2.0001, 0.01)
+    xx, zz = np.meshgrid(g - 1.0, g - 1.0)
+    v = np.column_stack([xx.ravel(), np.full(xx.size, 3.0), zz.ravel()])
+    n = len(g)
+    i = (np.arange(n - 1)[:, None] * n + np.arange(n - 1)[None, :]).ravel()
+    f = np.concatenate([np.column_stack([i, i + 1, i + n]), np.column_stack([i + 1, i + n + 1, i + n])])
+    dv, df, dc = decimate(v, f, np.full((len(v), 3), 200.0), 0.1)
+    assert len(dv) < len(v) / 50 and len(df) > 0 and dc.max() == 200 and df.max() < len(dv)
+    nrm = vertex_normals(dv, df)
+    assert np.abs(nrm[:, 1]).min() > 0.99  # the wall faces along y
+
+    pose = Pose(0.5, 1.0, 0.2, 90.0)  # boresight along the scan's +X
+    q = pose.to_radar(np.array([[2.5, 1.0, 0.2], [0.5, 2.0, 0.2]]))
+    assert q[0] == pytest.approx([0.0, 2.0, 0.0], abs=1e-9) and q[1] == pytest.approx([-1.0, 0.0, 0.0], abs=1e-9)
+    assert Pose(0, 0, 0, 0, mirror=True).to_radar(np.array([[1.0, 2.0, 0.0]]))[0] == pytest.approx([-1.0, 2.0, 0.0])
+
+    # the wall returns where the wave meets it at a right angle: straight ahead of a radar at the origin, at 3 m
+    out = fit_pose(dv, nrm, [{"range_m": 2.6, "az_deg": 0.0, "el_deg": 0.0}], Pose(0.0, 0.0, 0.0),
+                   span_m=(0.0, 0.6, 0.0), step_m=0.2, yaw_span=0.0)
+    assert out["score"] == 1.0 and out["pose"].y == pytest.approx(0.4, abs=0.11)
+
+    scene = Scene(tmp_path / "_state")
+    scene.store({"vertices": dv, "faces": df, "colors": dc, "normals": nrm,
+                 "meta": np.array(json.dumps({"source": "wall.glb", "cell_m": 0.1, "source_vertices": len(v), "source_faces": len(f)}))})
+    rec = Recorder(tmp_path)
+    path = rec.start("api", "", "presence_5hz", profile.text, "test")
+    rec.write(0.0, make_packet(0, None, scene_frames(profile)), "empty", 0, None)
+    rec.stop()
+    engine = Engine(packaged_profiles(), _no_sensor, Recorder(tmp_path), replay=path, loop_source=False, replay_speed=0,
+                    state_dir=tmp_path / "_state")
+    with TestClient(create_app(engine, token="t")) as client:
+        info = client.get("/api/scene").json()
+        assert info["present"] and info["vertices"] == len(dv) and info["pose"]["yaw_deg"] == 0.0
+        mesh = client.get("/api/scene/mesh").json()
+        assert len(mesh["v"]) == 3 * len(dv) and len(mesh["f"]) == 3 * len(df) and mesh["v"][1] == 3000
+        body = {"x": 1.0, "y": -1.3, "z": 0.05, "yaw_deg": 5.0, "mirror": False}
+        assert client.put("/api/scene/pose", json=body).status_code == 401
+        assert client.put("/api/scene/pose", json=body, headers={"x-radarscope-token": "t"}).json() == body
+    assert Scene(tmp_path / "_state").pose == Pose(1.0, -1.3, 0.05, 5.0)
+    assert Scene(None).info() == {"present": False, "pose": {"x": 0.0, "y": 0.0, "z": 0.0, "yaw_deg": 0.0, "mirror": False}}
+
+
+def scene_frames(profile):
+    return scene(profile, 1, None, np.random.default_rng(1))[0]
+
+
+def test_tracker_follows_two_walkers_and_keeps_their_ids():
+    from radarscope.tracker import Tracker
+
+    rng = np.random.default_rng(4)
+    trk = Tracker(0.125)
+    seen: list[set[int]] = []
+    for i in range(80):
+        t = i * 0.125
+        centres = [(-1.5 + 0.3 * t, 2.0), (-2.6, 4.0 - 0.25 * t)]  # one walks sideways, one walks toward the radar
+        pts = np.concatenate([np.column_stack([rng.normal(cx, 0.12, 8), rng.normal(cy, 0.12, 8), rng.normal(0, 0.3, 8), np.full(8, 0.5)])
+                              for cx, cy in centres])
+        out = trk.push(pts, np.full(len(pts), 15.0))
+        seen.append({t.id for t in out})
+    assert seen[0] == set() and seen[-1] == {1, 2}  # confirmed after a few frames, never renumbered
+    assert all(s <= {1, 2} for s in seen)
+    a, b = sorted(trk.tracks, key=lambda t: t.id)
+    assert a.x[0] == pytest.approx(-1.5 + 0.3 * 79 * 0.125, abs=0.25) and a.x[2] == pytest.approx(0.3, abs=0.15)
+    assert b.x[1] == pytest.approx(4.0 - 0.25 * 79 * 0.125, abs=0.25) and b.x[3] == pytest.approx(-0.25, abs=0.15)
+    for _ in range(20):  # both stop: no moving points, the tracks end
+        out = trk.push(np.zeros((0, 4)), np.zeros(0))
+    assert out == []
+
+
+def test_points_only_profile_gives_tracks_doppler_and_people():
+    low = packaged_profiles()["low_latency"]
+    pipe = Pipeline(low, Settings())
+    rng = np.random.default_rng(5)
+    st = None
+    for i in range(40):
+        pts = np.column_stack([rng.normal(0.5, 0.1, 10), rng.normal(2.0 + 0.05 * i, 0.1, 10), rng.normal(0, 0.2, 10), np.full(10, 0.75)])
+        st = pipe.push(parse_packet(i / 18, make_packet(i, pts), low.n_range_bins))
+    assert st.scene == "moving" and st.people == 1 and len(st.tracks) == 1 and st.maps is None
+    k = int(np.argmax(st.doppler))
+    assert (k - low.n_doppler // 2) * low.speed_bin_ms == pytest.approx(0.75, abs=low.speed_bin_ms)
+
+
+def test_service_api_validates_applies_and_streams(profile, tmp_path: Path):
+    from fastapi.testclient import TestClient
+
+    from radarscope.events import parse_types
+    from radarscope.server import create_app
+
+    rec = Recorder(tmp_path)
+    path = rec.start("api", "", "presence_5hz", profile.text, "test")
+    for i, z in enumerate(scene(profile, 20, None, np.random.default_rng(8))):
+        rec.write(i * 0.2, make_packet(i, None, z), "empty", 0, None)
+    rec.stop()
+    engine = Engine(packaged_profiles(), _no_sensor, Recorder(tmp_path), replay=path, loop_source=False, replay_speed=0)
+    with TestClient(create_app(engine)) as client:
+        caps = client.get("/api/v1/capabilities").json()
+        assert caps["api"] == "v1" and "labels" in caps["events"]["types"] and caps["spec"]["defaults"]["frame_rate_hz"] == 8.0
+        ok = client.post("/api/v1/config/validate", json={"spec": {"frame_rate_hz": 5}}).json()
+        assert ok["valid"] and ok["config"]["derived"]["frame_rate_hz"] == 5.0 and ok["config"]["origin"] == "designed"
+        bad = client.post("/api/v1/config/validate", json={"spec": {"frame_rate_hz": 20}}).json()
+        assert not bad["valid"] and "halts the radar" in bad["problems"][0]
+        r = client.put("/api/v1/config", json={"spec": {"frame_rate_hz": 20}})
+        assert r.status_code == 422 and r.headers["content-type"].startswith("application/problem+json") and r.json()["problems"]
+        assert client.put("/api/v1/config", json={"profile": "presence_5hz", "cfg": "x"}).status_code == 422
+        assert client.put("/api/v1/config", json={"spec": {"nope": 1}}).status_code == 422
+        assert client.put("/api/v1/config", json={"profile": "low_latency"}, headers={"if-match": '"stale"'}).status_code == 412
+        cfg = client.get("/api/v1/config")
+        assert cfg.headers["etag"] == f'"{cfg.json()["id"]}"' and cfg.json()["derived"]["range_bins"] == 256
+        applied = client.put("/api/v1/config", json={"cfg": packaged_profiles()["low_latency"].text})
+        assert applied.status_code == 202 and applied.json()["origin"] == "raw" and engine.profiles["raw"].n_doppler == 32
+        doc = client.get("/api/v1/asyncapi.json").json()
+        assert doc["asyncapi"] == "3.0.0" and set(doc["components"]["messages"]) == {"config", "frame", "labels", "status"}
+        assert client.get("/api/v1/events?types=nope").status_code == 400
+        labels = client.get("/api/v1/labels").json()
+        assert labels["type"] == "dev.radarscope.labels.v1" and labels["specversion"] == "1.0" and labels["data"]["scene"] == "empty"
+    bus = engine.bus
+    assert bus.emitted["frame"] == 20 and bus.emitted["labels"] == 4 and bus.emitted["config"] == 1
+    # a client that reconnects with the last sequence it saw gets the labels it missed, in order
+    first = int(bus.recent["labels"][0]["sequence"])
+    sub = bus.subscribe(parse_types("labels"), after=first)
+    got = [int(sub.queue.get_nowait()["sequence"]) for _ in range(sub.queue.qsize())]
+    assert got == sorted(got) and len(got) == 3 and min(got) > first
+    fresh = bus.subscribe(parse_types(None))  # a new client: the current config first
+    assert fresh.queue.get_nowait()["type"] == "dev.radarscope.config.v1" and fresh.queue.empty()
 
 
 def test_packet_roundtrip_and_length_check(profile):
@@ -196,7 +363,7 @@ def test_http_api_over_a_replay(profile, tmp_path: Path):
         assert client.get("/api/recordings/..%2Fsecret.bin/analysis").status_code == 404
         assert client.get("/api/recordings/nope.bin/file").status_code == 404
         system = client.get("/api/system").json()
-        assert {p["name"] for p in system["profiles"]} == {"presence_5hz", "room_scan"}
+        assert {p["name"] for p in system["profiles"]} == {"presence_8hz", "presence_5hz", "room_scan", "doppler_3hz", "low_latency"}
         assert client.post("/api/live", json={"profile": "nope"}).status_code == 404
         assert client.post("/api/record/start", json={"label": "x"}).status_code == 409  # not live
         assert client.get("/api/room").json()["frames"] == 0

@@ -40,6 +40,7 @@ import numpy as np
 
 from .profile import Profile
 from .protocol import Frame
+from .tracker import Tracker
 
 SCENES = ("empty", "still_presence", "still_breathing", "moving", "scan")
 
@@ -70,6 +71,7 @@ class Settings:
     trail_s: float = 30.0  # length of a mover's trail
     trail_gap_s: float = 3.0  # a trail ends after this long without a mover
     track_jump_m: float = 1.2  # a mover this far from the track starts a new track
+    parked_s: float = 45.0  # how long a place where a track ended counts as a person without other evidence
 
 
 @dataclass
@@ -103,6 +105,11 @@ class State:
     points: list[list[float]]  # x, y, z, v, snr, moving(0|1); leakage points removed
     maps: dict | None = None  # present on map updates (about 1 per second)
     breath: dict | None = None  # on map updates: waveform of the still target whose motion repeats best
+    tracks: list[dict] = field(default_factory=list)  # confirmed tracks of moving bodies (tracker.Track.to_json)
+    doppler: list[int] | None = None  # per speed bin: summed SNR (dB) of this frame's moving points
+    people: int = 0  # confirmed tracks + still targets that no track is near
+    radar: dict | None = None  # the radar's own timing of the previous frame and its temperature
+    parked: list[dict] = field(default_factory=list)  # places where a track ended inside the view (x, y, since, id)
 
     def to_json(self) -> dict:
         return asdict(self)
@@ -169,9 +176,15 @@ class Pipeline:
 
     def __post_init__(self) -> None:
         s, p = self.settings, self.profile
-        if not p.azimuth_heatmap or p.clutter_removal:
-            raise ValueError("the pipeline needs the azimuth heatmap on and firmware clutter removal off")
         self.fs = p.frame_rate_hz
+        # a moving point is clear of the leakage beside zero speed: 1.5 speed bins, at most point_speed_min
+        self.speed_min = min(s.point_speed_min, max(0.19, 1.5 * p.speed_bin_ms))
+        self.tracker = Tracker(1.0 / self.fs)
+        self.parked: list[dict] = []  # where a track ended inside the view: a person who stopped there
+        self.defer_still = False  # True: the caller runs _still_from_window(still_job) and sets still_result
+        self.still_job: np.ndarray | None = None
+        self.still_result: tuple[list[Target], np.ndarray, dict | None] | None = None
+        self._last_stills: list[Target] = []
         self.r0 = int(np.ceil(s.r_min_m / p.range_bin_m))
         self.r1 = min(p.n_range_bins, int(s.r_max_m / p.range_bin_m))
         self.ranges = np.arange(self.r0, self.r1) * p.range_bin_m
@@ -249,25 +262,34 @@ class Pipeline:
 
     def push(self, frame: Frame) -> State:
         s = self.settings
-        if frame.azimuth is None:
-            raise ValueError("frame has no azimuth heatmap; check guiMonitor in the profile")
-        z = frame.azimuth[self.r0 : self.r1]
+        still_ok = self.profile.still_capable and frame.azimuth is not None
         if self.first_fno is None:
             self.first_fno = frame.frame_number
         lost = frame.frame_number - self.first_fno - self.n
 
-        consecutive = self.prev is not None and frame.frame_number == self.prev_fno + 1
-        if consecutive:
-            p = np.abs(self._beamform(z - self.prev)) ** 2
-            self.activity = (s.activity_ema * p + (1 - s.activity_ema) * self.activity).astype(np.float32)
-        self.prev, self.prev_fno = z, frame.frame_number
-        self.buf[self.n % self.W] = z
+        consecutive = self.prev_fno is not None and frame.frame_number == self.prev_fno + 1
+        if still_ok:
+            z = frame.azimuth[self.r0 : self.r1]
+            if consecutive and self.prev is not None:
+                p = np.abs(self._beamform(z - self.prev)) ** 2
+                self.activity = (s.activity_ema * p + (1 - s.activity_ema) * self.activity).astype(np.float32)
+            self.prev = z
+            self.buf[self.n % self.W] = z
+        self.prev_fno = frame.frame_number
         self.n += 1
 
         # movers, from the demo's points
         pts = frame.points
-        keep, moving = moving_points(pts, s.point_speed_min, s.r_min_m, s.leak_range_m)
+        keep, moving = moving_points(pts, self.speed_min, s.r_min_m, s.leak_range_m)
         self.recent.append(pts[moving])
+        side = frame.side if len(frame.side) == len(pts) else np.zeros((len(pts), 2), np.float32)
+        tracks = [t.to_json() for t in self.tracker.push(pts[moving], side[moving, 0])] if self.classify else []
+        nd, dv = self.profile.n_doppler, self.profile.speed_bin_ms
+        spec = np.zeros(nd)
+        if moving.any():
+            k = np.clip(np.round(pts[moving, 3] / dv).astype(int) + nd // 2, 0, nd - 1)
+            np.add.at(spec, k, 10 ** (side[moving, 0] / 10))
+        doppler = np.round(10 * np.log10(np.maximum(spec, 1.0))).astype(int).tolist()
         mv = np.concatenate(list(self.recent)) if self.recent else pts[:0]
         movers: list[Target] = []
         if self.classify and len(mv) >= s.moving_points_min:
@@ -293,16 +315,29 @@ class Pipeline:
         quiet = self.n - self.last_mover_n if self.last_mover_n is not None else self.n
         ready = self.n >= self.min_frames
         maps = breath = None
-        if self.n % self.every == 0 and consecutive:
+        if frame.range_doppler is not None:
+            rd = frame.range_doppler[self.r0 : self.r1]
+            maps = {"range_doppler": np.clip(np.round(rd - np.median(rd)), 0, 60).astype(int).tolist()}
+        if self.n % self.every == 0 and consecutive and still_ok:
             act_db = self._db_over_median(self.activity)
             # range_*: the strongest direction per range bin, for the range-over-time picture
-            maps = {"activity": self._grid(act_db),
+            maps = {**(maps or {}), "activity": self._grid(act_db),
                     "range_activity": np.clip(np.round(act_db.max(axis=1)), 0, 60).astype(int).tolist()}
             self._stills = []
             if self.classify and ready and quiet >= max(self.min_frames, int(s.quiet_s * self.fs)):
-                self._stills, micro_db, breath = self._still_targets(min(quiet, self.W))
-                maps["micro"] = self._grid(micro_db)
-                maps["range_micro"] = np.clip(np.round(micro_db.max(axis=1)), 0, 60).astype(int).tolist()
+                if self.defer_still:
+                    # the engine computes it off the frame path (it takes tens of ms) and hands it back
+                    self.still_job = self._window(min(quiet, self.W)).copy()
+                    result, self.still_result = self.still_result, None
+                else:
+                    result = self._still_from_window(self._window(min(quiet, self.W)))
+                if result is not None:
+                    self._stills, micro_db, breath = result
+                    maps["micro"] = self._grid(micro_db)
+                    maps["range_micro"] = np.clip(np.round(micro_db.max(axis=1)), 0, 60).astype(int).tolist()
+                elif self.defer_still:
+                    self._stills = self._last_stills  # no new result yet: the last decision stands
+            self._last_stills = self._stills
             # dwell: a place keeps its seconds only while a still target is there at every update
             dwell: dict[tuple[int, int], float] = {}
             for t in self._stills:
@@ -311,7 +346,13 @@ class Pipeline:
                 t.dwell_s = round(dwell[key], 1)
             self._dwell = dwell
         if movers:
-            self._stills = []
+            # The still-target window restarts at every motion, also at a small one of a seated person. The
+            # places that held a still target stay as parked places, so that person does not vanish for the
+            # 12 s the window needs. A track that starts there (the person walks away) removes the place.
+            for t in self._stills:
+                if all(np.hypot(t.x - p["x"], t.y - p["y"]) > 1.0 for p in self.parked):
+                    self.parked.append({"x": t.x, "y": t.y, "since": frame.t_host, "id": 0})
+            self._stills, self._last_stills, self.still_result = [], [], None  # a result from before the mover is stale
         stills = self._stills
 
         if not self.classify:
@@ -326,14 +367,45 @@ class Pipeline:
             scene = "empty"
         self.scene, self.targets = scene, movers + stills
 
-        side = frame.side if len(frame.side) == len(pts) else np.zeros((len(pts), 2), np.float32)
         points = np.round(np.column_stack([pts[keep], side[keep, 0], moving[keep]]), 2).tolist() if keep.any() else []
-        return State(frame.t_host, frame.frame_number, lost, scene, ready, self.targets, points, maps, breath)
+        # A track that ends inside the view is a person who stopped. Keep the place ("parked") until a
+        # track starts near it, a still target takes over, or parked_s passes: the count must not drop
+        # to zero in the seconds between "stopped walking" and "seen as a still target".
+        for t in self.tracker.ended:
+            r, az = float(np.hypot(t.x[0], t.x[1])), abs(float(np.degrees(np.arctan2(t.x[0], t.x[1]))))
+            if 0.7 <= r <= s.r_max_m - 0.3 and az <= 50:
+                self.parked.append({"x": round(float(t.x[0]), 2), "y": round(float(t.x[1]), 2), "since": frame.t_host, "id": t.id})
+        real = [k for k in tracks if not k["shadow"]]
+        near = lambda p, q, d: np.hypot(p["x"] - q["x"], p["y"] - q["y"]) <= d  # noqa: E731
+        self.parked = [p for p in self.parked if frame.t_host - p["since"] <= s.parked_s
+                       and not any(near(p, k, 1.0) for k in real)
+                       and not any(np.hypot(p["x"] - t.x, p["y"] - t.y) <= 1.0 for t in stills)
+                       # the two stages measure direction in different ways and disagreed by 45 deg on one evening,
+                       # so a still target at the same distance (0.5 m) also takes a parked place over
+                       and not any(abs(float(np.hypot(p["x"], p["y"])) - t.range_m) <= 0.5 for t in stills)]
+        # A still target within 0.8 m of a track is that person, not one more. One beyond 50 deg is at the edge
+        # of the antenna's view, where the 8-antenna beam is widest: shown, not counted.
+        apart = [t for t in stills if abs(t.azimuth_deg) <= 50 and all(np.hypot(t.x - k["x"], t.y - k["y"]) > 0.8 for k in real)]
+        people = len(real) + len(apart) + len(self.parked) if self.classify else 0
+        if movers and not real:
+            people = max(people, 1)
+        if scene == "empty" and self.classify and (real or self.parked):
+            # a track that still coasts is a mover; a parked place is somebody who walked there and did not walk away
+            self.scene = scene = "moving" if real else "still_presence"
+        radar = None
+        if frame.stats is not None:
+            proc_us, uart_us, margin_us = frame.stats
+            radar = {"processing_ms": round(proc_us / 1e3, 1), "uart_ms": round(uart_us / 1e3, 1),
+                     "slack_ms": round((margin_us - uart_us) / 1e3, 1), "temp_c": frame.temp_c}
+        return State(frame.t_host, frame.frame_number, lost, scene, ready, self.targets, points, maps, breath,
+                     tracks, doppler, people, radar, [dict(p) for p in self.parked])
 
-    def _still_targets(self, n_frames: int) -> tuple[list[Target], np.ndarray, dict | None]:
-        """Still targets over the last ``n_frames`` (the frames since the last mover)."""
+    def _still_from_window(self, zw: np.ndarray) -> tuple[list[Target], np.ndarray, dict | None]:
+        """Still targets in ``zw``: the heatmaps since the last mover, (frames, range, antenna).
+
+        Reads no state that ``push`` writes, so the engine can run it in a worker thread.
+        """
         s = self.settings
-        zw = self._window(n_frames)
         b = bandpass(self._beamform(zw - zw.mean(axis=0)), self.fs, s.band_lo_hz, s.band_hi_hz)  # (T, R, A)
         micro_db = self._db_over_median((np.abs(b) ** 2).sum(axis=0))
         out: list[Target] = []

@@ -10,3 +10,13 @@ port = 8765
 
 [recording]
 dir = "/home/monad/radarscope-recordings"
+
+# Every live frame, one file per hour, in /home/monad/radarscope-recordings/continuous.
+# The oldest files go when the archive is older than 30 days, larger than 120 GB,
+# or when the disk has less than 20 GB free.
+[archive]
+enabled = true
+segment_minutes = 60
+max_days = 30
+max_gb = 120
+min_free_gb = 20

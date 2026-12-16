@@ -12,6 +12,9 @@ dependencies = [
     "pyserial>=3.5",
 ]
 
+[project.optional-dependencies]
+scan = ["trimesh>=4", "pillow>=10"]  # only for `radarscope scan`: reading a GLB, OBJ or PLY file
+
 [project.scripts]
 radarscope = "radarscope.cli:main"
 

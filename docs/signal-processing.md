@@ -18,6 +18,32 @@ view 120° by 80°. The heatmap has no elevation. Only the points carry height.
 Axes: x sideways, y distance from the radar, z height relative to the radar. The board must stand upright
 with the antenna end up and the receiver row horizontal.
 
+## Profiles
+
+| Profile | Range bins | Speed bin | Frames/s | Sends | Gives |
+|---|---|---|---|---|---|
+| `presence_8hz` (default) | 128 × 4.4 cm (5.6 m) | 0.126 m/s, ±4 m/s | 8 | points, azimuth heatmap | movers, tracks, still targets, room |
+| `presence_5hz` | 256 × 4.4 cm (11.3 m) | 0.81 m/s, ±13 m/s | 5 | points, azimuth heatmap | the same, coarse speed |
+| `room_scan` | 256 × 4.4 cm | 0.81 m/s | 5 | points (CFAR 6 dB), azimuth heatmap | room model only |
+| `doppler_3hz` | 128 × 4.4 cm | 0.126 m/s | 3.3 | points, range-Doppler heatmap, firmware clutter removal | movers, tracks, the radar's range-speed map |
+| `low_latency` | 128 × 4.4 cm | 0.25 m/s | 18 | points, firmware clutter removal | movers, tracks |
+
+**The speed bin comes from the idle time, not only from the loop count.** One Doppler sample is taken per
+chirp period of one transmitter: 3 × (idle + ramp). The first profile used a 7 µs idle time, so that period
+was 93 µs: a highest speed of 13 m/s and, with 32 loops, a speed bin of 0.81 m/s. No person moves at
+13 m/s. `presence_8hz` waits 76 µs between chirps (period 300 µs, highest speed 4 m/s) and uses 64 loops:
+the bin is 0.126 m/s. To keep 64 loops in the radar's 768 kB of cube memory, it samples 128 range bins at
+half the rate. The bin stays 4.4 cm and the reach falls from 11.3 m to 5.6 m.
+
+Measured on 2026-12-14: the demo reported point speeds in steps of 0.126 m/s (599 frames at a 100 ms
+period, 0 lost). At 125 ms through the service: 8.0 frames/s, 0 lost, 44 ms of each frame free.
+
+**One frame must fit its period.** The mmWave SDK user guide says that the demo asserts when the next
+frame starts while the current one is still in work. Two profiles halted the board that way, and only the
+reset switch recovered it: 20 ms period with 19.5 ms of UART output, and 62.5 ms period with 19 ms chirps
++ 7 ms processing + 46 ms UART. `profile.parse_profile` adds the three parts (the UART part with 150
+points per frame) and refuses a profile over 90 % of its period. The most points seen in one frame was 51.
+
 ## Step 1: remove Doppler leakage from the points
 
 With firmware clutter removal off, a strong static return leaks into the two Doppler bins beside zero.
@@ -39,6 +65,52 @@ separated.
 Measured, in another profile (100 ms frames, firmware clutter removal on, CFAR 15 dB): a walking person
 gave a point beyond 0.5 m in 81 % of frames, a median of 16 moving points per frame. An empty room at CFAR
 10 dB gave 5 points in 599 frames. Not measured: a walk in the presence profile itself.
+
+A point counts as moving from 1.5 speed bins, and at most from `point_speed_min`: 0.4 m/s in the 0.81 m/s
+profiles, 0.19 m/s in the 0.126 m/s profiles. In the fine profiles the leakage sits at ±0.126 m/s, below
+that limit, so it is never a mover. A seated person who moves an arm now gives moving points. The app
+labels a track slower than 0.25 m/s "moves in place".
+
+## Step 2b: tracks, from the moving points (`tracker.py`)
+
+1. Drop moving points more than 1.6 m above or below the radar, or outside ±60° of azimuth.
+2. Pool the moving points of the last 0.4 s. Group them: two points within 0.6 m on the floor plane are
+   one group (single linkage). A group needs 6 points.
+3. One measurement per group: the SNR-weighted centre.
+4. One Kalman filter per track (state x, y, vx, vy, constant velocity, 3 m/s² process noise, 0.25 m
+   measurement noise). Measurements go to tracks nearest first, inside a 1 m gate.
+5. A track is reported after 5 hits. Without a measurement its speed is damped by 0.6 per frame, and it is
+   removed after 1 s.
+6. **Shadow.** A track behind another one within 20° of direction, with at most half of its points, is
+   marked `shadow` and is not counted.
+7. **Parked.** A track that ends inside the view (0.7 m to 4.7 m, within ±50°) leaves a parked place for
+   `parked_s` (45 s), until a track starts within 1 m or a still target appears within 1 m. This keeps
+   the count from falling to zero between "stopped walking" and "seen as a still target". The place of a
+   still target also becomes a parked place when a motion starts, because the still-target window restarts
+   at every motion, also at a small one of a seated person. Measured on one 109 s recording of the evening
+   (871 frames, 0 lost, nobody instructed): without this rule the scene was `empty` for 14.8 % of the time
+   between movements of a person who stayed in view; with it, 0 %. That the person stayed is what the live
+   view showed, not a logged fact.
+
+`people` = tracks that are not shadows + still targets farther than 0.8 m from every track + parked
+places.
+
+Measured on one capture (60 s, about 18 s of movement, the number of people in the room not recorded):
+before the filters of steps 1 and 6 the tracker reported up to 4 tracks at once. The extra tracks had 4 to
+6 points against 20 to 45 of the main track. They lay about 1.2 m behind it in the same direction, or 1.6
+to 2.7 m above the radar, or behind the radar's plane. A second path by way of a wall or the ceiling fits
+all three. With the filters: 123 frames with one track, 55 with two, none with more, and the second track
+was the one 1.2 m behind. **Not measured:** two people, and any count against ground truth. The cluster
+and Kalman recipe is the published one for point-cloud radar
+(Huang 2021, "Indoor Detection and Tracking of People Using mmWave Sensor"); the shadow and parked rules
+are this project's own and rest on that one capture.
+
+## Speed over time
+
+Per frame, one row: for each speed bin, the summed SNR of the moving points with that radial speed. The
+app stacks the rows of the last 30 s. This is a point-cloud speed picture, not a spectrogram of the raw
+signal: it shows only what passed the radar's detector. `doppler_3hz` sends the radar's own range-Doppler
+map instead (16.4 kB per frame, so 3.3 frames/s).
 
 ## Step 3: still targets, from the heatmap
 
@@ -143,7 +215,14 @@ in distance. It does not show shapes.
 | Detection threshold | `cfarCfg ... <dB>` | More static points at a lower threshold, and more noise points | Used: 15 dB to classify, 6 dB to scan |
 | Second azimuth peak | `multiObjBeamForming -1 1 <ratio>` | A second direction per range bin | Used in `room_scan` (0.2) |
 | Firmware clutter removal | `clutterRemoval -1 <0/1>` | On: only movers, no leakage, heatmap all zeros | Off in both profiles |
-| Frame period | `frameCfg ... <ms>` | Limited by the UART: 92 kB/s. A heatmap frame is about 8.7 kB | 200 ms. Under 33 ms halts the firmware |
-| Chirp loops | `frameCfg 0 2 <loops>` | Finer speed bins, more gain | Not tried: 64 loops need 786 kB for the radar cube, the size of the L3 memory (by calculation) |
-| Bandwidth | `profileCfg` slope and samples | Range resolution | 3.4 of 4 GHz is already sampled |
+| Frame period | `frameCfg ... <ms>` | One frame = chirps + processing + UART (92 kB/s) and must fit the period | A frame that does not fit halts the firmware (two cases) |
+| Idle time | `profileCfg 0 60 <idle>` | Sets the highest speed, and with the loops the speed bin | 76 µs in the fine profiles: 0.126 m/s bins |
+| Chirp loops | `frameCfg 0 2 <loops>` | Finer speed bins, more gain | 64 loops with 128 range bins (400 kB of the 768 kB cube memory). 64 loops with 256 bins do not fit |
+| Samples and rate | `profileCfg ... <samples> <ksps>` | Half the samples at half the rate: the same range bin, half the reach, half the heatmap bytes | 128 at 6.25 Msps in the fine profiles |
+| Bandwidth | `profileCfg` slope | Range resolution | 3.4 of 4 GHz is sampled. The designer lowers the slope for a longer reach |
+| Range-Doppler heatmap | `guiMonitor` field 6 | The radar's range-speed map, 2 B per cell | `doppler_3hz` |
+| Statistics | `guiMonitor` field 7 | Processing and UART time of each frame, and ten temperatures | On in every profile. The app shows them |
+| Sub-frames | `advFrameCfg`, `dfeDataOutputMode 3` | Up to four chirp designs in one frame | Not used. The mode cannot change without a reboot of the radar (SDK user guide) |
+| Calibration | `compRangeBiasAndRxChanPhase` | Range bias and the phase of each antenna | Identity. It needs a corner reflector at a known distance |
+| Other firmware | TI Radar Toolbox | 3D people tracking with target height, vital signs | Needs a reflash with the SOP switches. Not done |
 | Position of the radar | none | The only lever that adds cross-range detail (synthetic aperture) | Not available with a fixed radar |

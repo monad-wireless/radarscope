@@ -39,7 +39,29 @@ radarscope is one Python process. It owns the radar, processes every frame, and 
 | `server.py` | HTTP and WebSocket surface. | `engine.py`, FastAPI |
 | `config.py`, `cli.py` | TOML config and the three commands. | all |
 
-`pipeline.py`, `room.py`, `profile.py` and `protocol.py` do no I/O. Tests drive them with synthetic packets.
+Added on 2026-12-14 (late):
+
+| Module | Responsibility | Depends on |
+|---|---|---|
+| `designer.py` | Turn a request in physical terms into radar commands. | `profile.py` |
+| `tracker.py` | Group the moving points and follow each body with a Kalman filter. No I/O. | numpy |
+| `events.py` | The event bus of the service API: CloudEvents envelope, sequence, replay buffer, bounded subscribers. | none |
+| `asyncapi.py` | The AsyncAPI description of the event stream. | `pipeline.py` |
+| `scene.py` | The stored room scan, the radar's pose in it, the scan converter and the pose search. | numpy (trimesh for the converter only) |
+| `static/service.js`, `static/scene3d.js` | The Service view and the canvas panels; the room scan as a mesh in the radar's frame. | – |
+
+**Two streams, one loop.** The app's WebSocket (`/ws`) carries everything the app draws, maps included.
+The service API (`/api/v1/events`, `/api/v1/ws`) carries CloudEvents for other programs. Both are fed by
+the same line of the engine loop, so they cannot disagree.
+
+**The still-target stage runs beside the loop.** It needs 23 to 53 ms once per second. On a live stream the
+engine hands it the window copy in a worker thread and takes the result at a later map update. A replay
+and the offline analysis compute it in line, so their results do not depend on timing.
+
+**The frame budget is checked in one place.** `profile.parse_profile` is the only way a profile enters
+the service (packaged, designed, raw, or from a file), and it refuses a frame that does not fit.
+
+`pipeline.py`, `tracker.py`, `room.py`, `profile.py` and `protocol.py` do no I/O. Tests drive them with synthetic packets.
 
 ## Decisions
 

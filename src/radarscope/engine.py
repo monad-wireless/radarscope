@@ -15,11 +15,15 @@ from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .analysis import recording_profile
+from .archive import Archive
+from .events import EventBus, LatencyStats
 from .pipeline import Pipeline, Settings, State
-from .profile import CLASSIFYING, Profile
+from .profile import CLASSIFYING, DEFAULT, PACKAGED, Profile
 from .protocol import PacketError, parse_packet
 from .recorder import Recorder
 from .room import Annotations, RoomModel
+from .scene import Scene
 from .sources import ReplaySource, Source, SourceError
 
 log = logging.getLogger("radarscope.engine")
@@ -31,19 +35,25 @@ class Engine:
     sensor: Callable[[Profile], Source]  # builds the live source for a profile
     recorder: Recorder
     settings: Settings = field(default_factory=Settings)
-    profile_name: str = "presence_5hz"
+    profile_name: str = DEFAULT
     replay: Path | None = None  # start with a recording instead of the sensor
     retry_s: float = 5.0
     loop_source: bool = True  # False: return when the first stream ends (record, tests)
     replay_speed: float = 1.0
     state_dir: Path | None = None  # where the room models and the annotations are kept; None: memory only
     room_save_s: float = 60.0
+    defer_still: bool = True  # live streams: compute still targets off the frame path
+    archive: Archive | None = None  # every live frame, in segments with a retention limit; None: off
 
     def __post_init__(self) -> None:
+        self._prune: asyncio.Future | None = None
+        if self.profile_name not in self.profiles:
+            self.profile_name = next(iter(self.profiles))
         self.live_profile = self.profile_name
         self.pipeline = Pipeline(self.profiles[self.profile_name], self.settings)
         self.room = self._open_room(self.profile_name)
         self.annotations = Annotations(self.state_dir / "annotations.json" if self.state_dir else None)
+        self.scene = Scene(self.state_dir)
         self.subscribers: set[asyncio.Queue[dict]] = set()
         self.status: dict = {"source": None, "mode": "replay" if self.replay else "live", "profile": self.profile_name,
                              "up": False, "error": None, "fps": 0.0, "bad_packets": 0, "replay_file": None}
@@ -51,6 +61,40 @@ class Engine:
         self.last: State | None = None
         self._switch = asyncio.Event()
         self._pending: tuple[str, object] | None = None
+        self.bus = EventBus()
+        self.latency = LatencyStats()
+        # how each profile came to be: packaged, designed from a request, or raw commands from a client
+        self.origins: dict[str, dict] = {n: {"origin": "packaged", "title": PACKAGED.get(n, n)} for n in self.profiles}
+        self.applied_unix = time.time()
+
+    # -- the configuration as the service API shows it -----------------------------
+
+    def apply_profile(self, name: str, profile: Profile, origin: dict) -> None:
+        """Register ``profile`` under ``name`` and switch the sensor to it."""
+        self.profiles[name] = profile
+        self.origins[name] = origin
+        self.request_live(name)
+
+    def config(self, name: str | None = None) -> dict:
+        name = name or self.status["profile"]
+        prof = self.profiles[name]
+        return {"id": prof.config_id, "name": name, **self.origins.get(name, {"origin": "packaged"}),
+                "classifies": name in CLASSIFYING or name not in PACKAGED,
+                "applied_unix": round(self.applied_unix, 3), "cfg": prof.text, "derived": prof.derived()}
+
+    def labels(self, state: State) -> dict:
+        """The scene in one object: what a consumer that wants labels, not data, reads."""
+        stills = [t for t in state.targets if t.kind == "still"]
+        return {
+            "t": state.t, "frame_number": state.frame_number, "config_id": self.pipeline.profile.config_id,
+            "mode": self.status["mode"], "ready": state.ready, "scene": state.scene, "people": state.people,
+            "tracks": [{k: v for k, v in t.items() if k != "trail"} for t in state.tracks],
+            "parked": state.parked,
+            "still": [{"x": t.x, "y": t.y, "range_m": t.range_m, "azimuth_deg": t.azimuth_deg, "strength_db": t.strength,
+                       "dwell_s": t.dwell_s, "repeat_per_min": t.breath_per_min, "repeat_score": t.breath_quality} for t in stills],
+            "quality": {"fps": self.status["fps"], "lost_frames": state.lost_frames, "bad_packets": self.status["bad_packets"],
+                        "radar": state.radar, "service_latency": self.latency.summary()},
+        }
 
     # -- room model on disk --------------------------------------------------------
 
@@ -104,6 +148,8 @@ class Engine:
             "frame_rate_hz": p.fs,
             "range_bin_m": p.profile.range_bin_m,
             "range_axis": {"first_m": round(float(p.ranges[0]), 4), "step_m": p.profile.range_bin_m, "n": len(p.ranges)},
+            "speed_axis": {"step_ms": round(p.profile.speed_bin_ms, 4), "n": p.profile.n_doppler, "moving_from_ms": round(p.speed_min, 3)},
+            "config": self.config(self.status["profile"]) if self.status["profile"] in self.profiles else None,
             "settings": {"moving_points_min": s.moving_points_min, "micro_db": s.micro_db, "acf_min": s.acf_min,
                          "window_s": s.window_s, "quiet_s": s.quiet_s, "r_min_m": s.r_min_m, "r_max_m": s.r_max_m,
                          "point_speed_min": s.point_speed_min},
@@ -116,6 +162,10 @@ class Engine:
     def start_recording(self, label: str, note: str) -> Path:
         prof = self.profiles[self.status["profile"]]
         return self.recorder.start(label, note, self.status["profile"], prof.text, str(self.status["source"]))
+
+    @staticmethod
+    async def _still(pipeline: Pipeline, window) -> None:  # noqa: ANN001
+        pipeline.still_result = await asyncio.to_thread(pipeline._still_from_window, window)
 
     def _publish(self, msg: dict) -> None:
         for q in self.subscribers:
@@ -135,15 +185,23 @@ class Engine:
             self.live_profile = str(arg)
         elif self.replay is not None:
             path, self.replay = self.replay, None
-            return ReplaySource(path, self.replay_speed), self.profile_name, "replay"
+            # a recording plays with the profile it was made with, not with the service's start profile
+            return ReplaySource(path, self.replay_speed), recording_profile(path, self.profiles), "replay"
         return self.sensor(self.profiles[self.live_profile]), self.live_profile, "live"
 
     async def run(self) -> None:
+        if self.archive is not None:
+            await asyncio.to_thread(self.archive.prune)
         while True:
             self._switch.clear()
             source, name, mode = self._next_source()
             profile = self.profiles[name]
-            self.pipeline = Pipeline(profile, self.settings, classify=name in CLASSIFYING)  # a new stream, a new window
+            # a new stream, a new window. A profile a client sent classifies; room_scan does not.
+            self.pipeline = Pipeline(profile, self.settings, classify=name in CLASSIFYING or name not in PACKAGED)
+            # live: the still-target stage (tens of ms once per second) runs in a worker thread, so no frame waits for it
+            self.pipeline.defer_still = self.defer_still and mode == "live"
+            still_task: asyncio.Task | None = None
+            self.applied_unix = time.time()
             if mode == "live" and name != self.room.profile_name:
                 self.save_room()
                 self.room = self._open_room(name)  # other thresholds, other shares: one model per profile
@@ -153,7 +211,9 @@ class Engine:
             self.last = None
             self.counters["stream_starts"] += 1
             self._publish({"type": "hello", **{k: v for k, v in self.hello().items() if k != "type"}})
+            self.bus.emit("config", {**self.config(name), "mode": mode, "source": source.name})
             t_mark, n_mark = time.monotonic(), 0
+            label_every = max(1, round(profile.frame_rate_hz))
             try:
                 async with aclosing(source.records()) as records:
                     async for t_host, pkt in records:
@@ -164,6 +224,9 @@ class Engine:
                             log.warning("dropped a packet: %s", e)
                             continue
                         state = self.pipeline.push(frame)
+                        if self.pipeline.still_job is not None and (still_task is None or still_task.done()):
+                            job, self.pipeline.still_job = self.pipeline.still_job, None
+                            still_task = asyncio.create_task(self._still(self.pipeline, job))
                         if mode == "live":
                             self.room.add(frame, [t for t in state.targets if t.kind == "still"])
                             if self.room.frames % save_every == 0:
@@ -178,10 +241,25 @@ class Engine:
                             t_mark, n_mark = now, 0
                         breath = next((t.breath_per_min for t in state.targets if t.breath_per_min), None)
                         self.recorder.write(t_host, pkt, state.scene, state.lost_frames, breath)
+                        if mode == "live" and self.archive is not None and self.archive.write(
+                                t_host, pkt, state.scene, state.lost_frames, name, profile.config_id, profile.text, source.name):
+                            # a new segment: apply the retention limits, off the frame path
+                            self._prune = asyncio.ensure_future(asyncio.to_thread(self.archive.prune))
                         msg = state.to_json()
                         msg["type"] = "frame"
                         msg["status"] = self.public_status()
+                        # service delay: last byte of the packet at the reader -> the event leaves the loop
+                        age_ms = (time.time() - t_host) * 1e3 if mode == "live" else None
+                        if age_ms is not None:
+                            self.latency.add(age_ms)
+                        msg["service_ms"] = round(age_ms, 2) if age_ms is not None else None
                         self._publish(msg)
+                        self.bus.emit("frame", {"t": state.t, "frame_number": state.frame_number, "config_id": profile.config_id,
+                                                "scene": state.scene, "people": state.people, "points": state.points,
+                                                "tracks": [{k: v for k, v in t.items() if k != "trail"} for t in state.tracks],
+                                                "doppler": state.doppler, "service_ms": msg["service_ms"]}, state.t)
+                        if self.counters["frames"] % label_every == 0:
+                            self.bus.emit("labels", self.labels(state), state.t)
                         if self._switch.is_set():
                             break
                 self.status.update(up=False, error=None if self._switch.is_set() else "source ended", fps=0.0)
@@ -192,9 +270,12 @@ class Engine:
             if self.recorder.active:
                 log.warning("stream stopped during a recording; closing %s", self.recorder.path)
                 self.recorder.stop()
+            if self.archive is not None:
+                self.archive.close()
             if mode == "live":
                 self.save_room()
             self._publish({"type": "status", "status": self.public_status()})
+            self.bus.emit("status", self.public_status())
             if not self.loop_source:
                 return
             if mode == "replay" and self._pending is None:

@@ -1,0 +1,100 @@
+# ruff: noqa: E501  (a data document: one schema property per line reads better than wrapped dicts)
+"""The AsyncAPI 3.0 description of the event stream, served at /api/v1/asyncapi.json.
+
+The control API has its OpenAPI description at /openapi.json (FastAPI writes it). This module
+is the same thing for the stream: which channels exist and what each event carries.
+"""
+
+from __future__ import annotations
+
+from . import __version__
+from .pipeline import SCENES
+
+_NUM = {"type": "number"}
+_TRACK = {
+    "type": "object",
+    "description": "One moving body, followed over frames. Coordinates in metres: x sideways, y away from the radar, z up, origin at the radar.",
+    "properties": {
+        "id": {"type": "integer", "description": "Stable while the body keeps moving. A body that stops and walks again gets a new id."},
+        "x": _NUM, "y": _NUM, "z": _NUM, "vx": _NUM, "vy": _NUM,
+        "speed_ms": _NUM, "radial_ms": {**_NUM, "description": "Median radial speed of the body's points. Positive is away from the radar."},
+        "range_m": _NUM, "azimuth_deg": _NUM, "z_lo": _NUM, "z_hi": _NUM,
+        "points": {"type": "integer"}, "age_s": _NUM,
+        "coasting": {"type": "boolean", "description": "True while the track is predicted without a measurement."},
+    },
+}
+_DATA = {
+    "config": {
+        "type": "object",
+        "description": "The configuration every later event was made with. Sent at each stream start and first to every new subscriber.",
+        "properties": {
+            "id": {"type": "string", "description": "Content hash of the radar commands. Events carry it as config_id."},
+            "name": {"type": "string"}, "origin": {"enum": ["packaged", "designed", "raw"]},
+            "cfg": {"type": "string", "description": "The commands sent to the radar."},
+            "derived": {"type": "object", "description": "Range bin, speed bin, frame rate, outputs, labels available, frame-time budget."},
+            "mode": {"enum": ["live", "replay"]}, "source": {"type": "string"},
+        },
+    },
+    "frame": {
+        "type": "object",
+        "description": "One radar frame. High rate: subscribe only when you need the points.",
+        "properties": {
+            "t": {**_NUM, "description": "Unix time (radar host clock) when the last byte of the frame arrived."},
+            "frame_number": {"type": "integer"}, "config_id": {"type": "string"}, "scene": {"enum": list(SCENES)},
+            "people": {"type": "integer"},
+            "points": {"type": "array", "description": "[x, y, z, radial speed, SNR dB, moving 0|1] per detection.", "items": {"type": "array", "items": _NUM}},
+            "tracks": {"type": "array", "items": _TRACK},
+            "doppler": {"type": "array", "description": "Per speed bin, summed SNR (dB) of the moving points. Bin k is (k - n/2) x speed_bin_ms.", "items": {"type": "integer"}},
+            "service_ms": {"type": ["number", "null"], "description": "Delay inside the service for this frame."},
+        },
+    },
+    "labels": {
+        "type": "object",
+        "description": "The scene once per second: the event for a consumer that wants labels and not data.",
+        "properties": {
+            "t": _NUM, "frame_number": {"type": "integer"}, "config_id": {"type": "string"}, "mode": {"enum": ["live", "replay"]},
+            "ready": {"type": "boolean", "description": "False in the first seconds of a stream: no still-target decision yet."},
+            "scene": {"enum": list(SCENES)},
+            "people": {"type": "integer", "description": "Confirmed tracks plus still targets that no track is near. Not validated against a head count."},
+            "tracks": {"type": "array", "items": _TRACK},
+            "still": {"type": "array", "items": {"type": "object", "properties": {
+                "x": _NUM, "y": _NUM, "range_m": _NUM, "azimuth_deg": _NUM, "strength_db": _NUM, "dwell_s": {"type": ["number", "null"]},
+                "repeat_per_min": {"type": ["number", "null"], "description": "Rate of a repeating slow motion. A candidate for breathing, not confirmed."},
+                "repeat_score": {"type": ["number", "null"]}}}},
+            "quality": {"type": "object", "description": "Frame rate, lost frames, the radar's timing and temperature, the service delay."},
+        },
+    },
+    "status": {"type": "object", "description": "Stream state, sent when a stream ends or fails.",
+               "properties": {"up": {"type": "boolean"}, "mode": {"type": "string"}, "profile": {"type": "string"}, "error": {"type": ["string", "null"]}}},
+}
+
+
+def document() -> dict:
+    messages = {}
+    for kind, data in _DATA.items():
+        messages[kind] = {
+            "name": f"dev.radarscope.{kind}.v1", "title": kind, "summary": data["description"], "contentType": "application/cloudevents+json",
+            "payload": {"type": "object", "required": ["specversion", "id", "sequence", "source", "type", "time", "data"], "properties": {
+                "specversion": {"const": "1.0"}, "id": {"type": "string"},
+                "sequence": {"type": "string", "description": "Grows by one per event. A gap means lost events."},
+                "source": {"type": "string"}, "type": {"const": f"dev.radarscope.{kind}.v1"},
+                "time": {"type": "string", "format": "date-time"}, "datacontenttype": {"const": "application/json"}, "data": data}},
+        }
+    return {
+        "asyncapi": "3.0.0",
+        "info": {"title": "radarscope event stream", "version": __version__,
+                 "description": "CloudEvents 1.0 (structured JSON) from one TI IWR6843 radar. The same events on two transports: "
+                                "Server-Sent Events and WebSocket. Query `types` selects event types (default: config, labels, status). "
+                                "Reconnect with the last sequence (`Last-Event-ID` header, or `after` on the WebSocket) to get what was missed."},
+        "servers": {"sse": {"host": "{host}:8765", "protocol": "http", "variables": {"host": {"default": "monad-radar01.local"}}},
+                    "ws": {"host": "{host}:8765", "protocol": "ws", "variables": {"host": {"default": "monad-radar01.local"}}}},
+        "channels": {
+            "sse": {"address": "/api/v1/events", "servers": [{"$ref": "#/servers/sse"}], "messages": {k: {"$ref": f"#/components/messages/{k}"} for k in _DATA}},
+            "ws": {"address": "/api/v1/ws", "servers": [{"$ref": "#/servers/ws"}], "messages": {k: {"$ref": f"#/components/messages/{k}"} for k in _DATA}},
+        },
+        "operations": {
+            "receiveSse": {"action": "receive", "channel": {"$ref": "#/channels/sse"}, "messages": [{"$ref": f"#/channels/sse/messages/{k}"} for k in _DATA]},
+            "receiveWs": {"action": "receive", "channel": {"$ref": "#/channels/ws"}, "messages": [{"$ref": f"#/channels/ws/messages/{k}"} for k in _DATA]},
+        },
+        "components": {"messages": messages},
+    }

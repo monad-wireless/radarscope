@@ -21,8 +21,10 @@ RECORD = struct.Struct("<dI")
 
 TLV_POINTS = 1
 TLV_AZIMUTH_HEATMAP = 4
+TLV_RANGE_DOPPLER = 5
 TLV_STATS = 6
 TLV_SIDE_INFO = 7
+TLV_TEMPERATURE = 9
 
 _EMPTY_POINTS = np.zeros((0, 4), np.float32)
 _EMPTY_SIDE = np.zeros((0, 2), np.float32)
@@ -40,6 +42,13 @@ class Frame:
     points: np.ndarray  # (n, 4) x, y, z in m, radial speed in m/s
     side: np.ndarray  # (n, 2) snr, noise in dB
     azimuth: np.ndarray | None  # complex64 (range bins, 8 virtual antennas), zero Doppler
+    range_doppler: np.ndarray | None = None  # float32 dB (range bins, speed bins), zero speed in the centre column
+    # stats TLV, microseconds: processing between frames, UART output, margin (which excludes the UART time)
+    stats: tuple[int, int, int] | None = None
+    temp_c: int | None = None  # hottest of the radar's ten temperature sensors
+
+
+_Q9_DB = 20 * np.log10(2) / 512.0  # the demo sends log2 magnitudes in Q9
 
 
 def parse_packet(t_host: float, pkt: bytes, n_range_bins: int) -> Frame:
@@ -70,6 +79,15 @@ def parse_packet(t_host: float, pkt: bytes, n_range_bins: int) -> Frame:
                 raise PacketError(f"azimuth heatmap of {ln} B does not fit {n_range_bins} range bins")
             iq = np.frombuffer(body, "<i2").astype(np.float32)
             frame.azimuth = (iq[1::2] + 1j * iq[0::2]).astype(np.complex64).reshape(n_range_bins, -1)
+        elif typ == TLV_RANGE_DOPPLER:
+            if ln % (n_range_bins * 2):
+                raise PacketError(f"range-Doppler heatmap of {ln} B does not fit {n_range_bins} range bins")
+            m = np.frombuffer(body, "<u2").reshape(n_range_bins, -1).astype(np.float32) * _Q9_DB
+            frame.range_doppler = np.fft.fftshift(m, axes=1)
+        elif typ == TLV_STATS and ln >= 12:
+            frame.stats = struct.unpack_from("<3I", body)
+        elif typ == TLV_TEMPERATURE and ln >= 28:
+            frame.temp_c = max(struct.unpack_from("<10h", body, 8))
     return frame
 
 
