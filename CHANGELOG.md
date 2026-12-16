@@ -22,6 +22,17 @@ the tag otherwise.
   bodies, still targets, journal walks, stay cells, the radar image and reflectors. A right-click on a
   piece, the floor or the radar opens its tools. Edit mode: drag the radar, its turn handle or a piece.
 
+- **Database sink** (`pgsink.py`, config `[database]`, extra `postgres`): pushes the activity journal into
+  PostgreSQL with MobilityDB. A walk is a `tgeompoint` in `trajectory.radar_path`, a stay a point and a
+  `tstzspan` in `trajectory.radar_stay`, every entry a row of `trajectory.radar_event`. It follows the
+  journal from the highest entry the database holds, so an outage loses nothing. `radarscope db-schema`
+  prints the tables. See `docs/operations.md`.
+- **Echo rule for still targets** (`Settings.still_echo_deg`, 35 degrees). A still target behind a nearer one
+  in the same direction is a second return of that body: it is shown, marked `echo`, and not counted as a
+  person, a parked place or a stay. Measured on 2026-12-16 with one person for 15 minutes: the people
+  estimate was 3 in 99 % of 891 updates before, and 1 in 100 % with the rule. The angle was chosen on that
+  one recording. Two still people in one direction now count as one.
+
 ### Changed
 
 - The app has the views Live, Signals, Recordings, Service and System. The Room view and the plotly 3D

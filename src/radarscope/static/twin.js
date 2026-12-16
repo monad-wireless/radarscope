@@ -358,12 +358,13 @@ function drawLive() {
       if (S.layers.labels && !t.shadow) { const lab = label(`#${t.id} ${t.speed_ms < 0.25 ? "in place" : t.speed_ms.toFixed(1) + " m/s"}`, color); lab.position.set(t.x, t.y, hi + 0.25); P.bodies.add(lab); }
     }
     for (const t of m.targets || []) if (t.kind === "still") {
-      const color = t.breath_per_min ? C.still : C.presence, pl = place(...scan.toPlan(t.x, t.y));
-      S.pulse.push({mesh: ring(t.x, t.y, 0.26, color), rate: t.breath_per_min || 0});
+      if (t.echo) { ring(t.x, t.y, 0.14, C.static, 0.5); continue; }  // a second return of a body: a faint mark, no person
+      const rate = t.breath_per_min || t.echo_repeat_per_min, color = rate ? C.still : C.presence, pl = place(...scan.toPlan(t.x, t.y));
+      S.pulse.push({mesh: ring(t.x, t.y, 0.26, color), rate: rate || 0});
       const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, Math.max(0.01, -z), 8), new THREE.MeshBasicMaterial({color, transparent: true, opacity: 0.6, depthWrite: false}));
       beam.rotation.x = Math.PI / 2; beam.position.set(t.x, t.y, z / 2); P.bodies.add(beam);
       if (pl.piece) lit.add(pl.piece.index);
-      if (S.layers.labels) { const lab = label(`still${t.breath_per_min ? " · " + Math.round(t.breath_per_min) + "/min" : ""}${pl.piece ? " · " + pl.piece.part.label : ""}`, color); lab.position.set(t.x, t.y, 0.3); P.bodies.add(lab); }
+      if (S.layers.labels) { const lab = label(`still${rate ? " · " + Math.round(rate) + "/min" : ""}${pl.piece ? " · " + pl.piece.part.label : ""}`, color); lab.position.set(t.x, t.y, 0.3); P.bodies.add(lab); }
     }
     for (const p of m.parked || []) ring(p.x, p.y, 0.2, C.presence, 0.45);
   }
@@ -520,7 +521,9 @@ function drawPlan() {
     g.fillStyle = css("--ink"); g.fillText(`#${t.id}`, v[0] + 10, v[1] - 9); g.globalAlpha = 1;
   }
   for (const t of m.targets || []) if (t.kind === "still") {
-    const v = at(t.x, t.y); g.strokeStyle = t.breath_per_min ? C.still : C.presence; g.lineWidth = 2.5; g.beginPath(); g.arc(v[0], v[1], 9, 0, 7); g.stroke();
+    const v = at(t.x, t.y);
+    if (t.echo) { g.strokeStyle = C.static; g.lineWidth = 1; g.setLineDash([2, 2]); g.beginPath(); g.arc(v[0], v[1], 5, 0, 7); g.stroke(); g.setLineDash([]); continue; }
+    g.strokeStyle = t.breath_per_min || t.echo_repeat_per_min ? C.still : C.presence; g.lineWidth = 2.5; g.beginPath(); g.arc(v[0], v[1], 9, 0, 7); g.stroke();
   }
   for (const q of m.parked || []) { const v = at(q.x, q.y); g.setLineDash([3, 3]); g.strokeStyle = C.presence; g.lineWidth = 1.5; g.beginPath(); g.arc(v[0], v[1], 9, 0, 7); g.stroke(); g.setLineDash([]); }
 }
@@ -616,7 +619,10 @@ function drawNow() {
   const m = S.last, el = $("twinnow"); if (!el || !m) return;
   const bits = [];
   for (const t of m.tracks || []) if (!t.shadow) bits.push(`<span class="chip" style="border-color:${trackColor(t.id)}">#${t.id} moves ${esc(placeText(place(...scan.toPlan(t.x, t.y))))}</span>`);
-  for (const t of m.targets || []) if (t.kind === "still") bits.push(`<span class="chip" style="border-color:${t.breath_per_min ? C.still : C.presence}">still ${esc(placeText(place(...scan.toPlan(t.x, t.y))))}${t.breath_per_min ? " · repeats " + Math.round(t.breath_per_min) + "/min" : ""}</span>`);
+  for (const t of m.targets || []) if (t.kind === "still" && !t.echo) {
+    const rate = t.breath_per_min || t.echo_repeat_per_min;
+    bits.push(`<span class="chip" style="border-color:${rate ? C.still : C.presence}">still ${esc(placeText(place(...scan.toPlan(t.x, t.y))))}${rate ? " · repeats " + Math.round(rate) + "/min" : ""}</span>`);
+  }
   const html = bits.join(" ");
   if (el.dataset.html !== html) { el.dataset.html = html; el.innerHTML = html; }
 }

@@ -57,12 +57,17 @@ Added on 2026-12-16:
 | `scene.py` (room plan) | A scan with named parts: rooms, furniture, doorways. The edits a person makes to a piece. Where a point of the radar's frame is on the plan (`locate`). The radar's room model on the plan (`fusion`). | numpy |
 | `activity.py` | Follow tracks and still targets over time and return events: occupied, vacant, room, path, stay. No I/O. | `pipeline.py`, `scene.py` |
 | `journal.py` | Number the events, append them to one file per day, keep the newest in memory, answer queries and the summary. | `activity.py` |
+| `pgsink.py` | Follow the journal and push it into PostgreSQL with MobilityDB. `statements` (event to SQL) is pure; `PgDb` is the only code that needs psycopg. | `journal.py` |
 | `static/twin.js` | The Live view: the room in 3D (three.js) and as a floor plan, the tools that edit the plan, the activity list. | `scene3d.js` |
 
 **Derive, then store.** `activity.py` turns a frame's state into events and touches no file. `journal.py`
 stores them and knows nothing about radar data. The engine joins the two in one line. A later consumer
 (a database loader, a classifier of postures) reads the journal or the event stream and needs no change
 in the loop.
+
+**A sink follows the journal.** The database sink is not a second path beside the journal. It reads the
+journal after the highest entry the database holds. The radar loop only sets a flag. A second sink (a
+message queue, another database) is one more follower of the same journal and needs no change in the loop.
 
 **The app draws only what changed.** The Live view has one WebGL picture and one canvas. A radar frame
 updates one point buffer and a few small objects. The fixed layers of the plan are drawn once into their

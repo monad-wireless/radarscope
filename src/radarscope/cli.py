@@ -71,7 +71,18 @@ def _engine(cfg: Config, loop_source: bool = True, profile_name: str | None = No
             segment_s=cfg.archive_segment_minutes * 60, max_age_s=cfg.archive_max_days * 86400,
             max_bytes=cfg.archive_max_gb * GB, min_free_bytes=cfg.archive_min_free_gb * GB,
         ) if keep_room and cfg.archive_enabled and not cfg.demo else None,
+        # only the service pushes, and only a real sensor: a demo would push its recordings as if they happened now
+        database=_database(cfg) if keep_room and cfg.database_url and not cfg.demo else None,
     )
+
+
+def _database(cfg: Config):  # noqa: ANN202
+    import socket
+
+    from .pgsink import PgDb
+
+    url = cfg.database_url
+    return cfg.database_source or f"/radarscope/{socket.gethostname()}", cfg.database_floor or None, lambda: PgDb.connect(url)
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
@@ -131,6 +142,13 @@ def cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_db_schema(_: argparse.Namespace) -> int:
+    from .pgsink import SCHEMA_SQL
+
+    print(SCHEMA_SQL.read_text(), end="")
+    return 0
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     ap = argparse.ArgumentParser(prog="radarscope", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -168,6 +186,9 @@ def main() -> int:
     c.add_argument("--pose", type=float, nargs=4, metavar=("X", "Y", "Z", "YAW"),
                    help="the radar in the scan frame (metres, Z up; a glTF point x y z is x -z y) and its yaw in degrees")
     c.set_defaults(fn=cmd_scan)
+
+    d = sub.add_parser("db-schema", help="print the SQL of the tables that the database sink writes to")
+    d.set_defaults(fn=cmd_db_schema)
 
     args = ap.parse_args()
     return args.fn(args)

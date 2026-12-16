@@ -92,8 +92,8 @@ labels a track slower than 0.25 m/s "moves in place".
    between movements of a person who stayed in view; with it, 0 %. That the person stayed is what the live
    view showed, not a logged fact.
 
-`people` = tracks that are not shadows + still targets farther than 0.8 m from every track + parked
-places.
+`people` = tracks that are not shadows + still targets that are not echoes and are farther than 0.8 m from
+every track + parked places.
 
 Measured on one capture (60 s, about 18 s of movement, the number of people in the room not recorded):
 before the filters of steps 1 and 6 the tracker reported up to 4 tracks at once. The extra tracks had 4 to
@@ -128,8 +128,38 @@ of data exist.
 Measured: a seated person at 2.3 m gave 27 to 36 dB over the median in every one-second update of a 103 s
 recording. A standing person at 2.2 m was a still target in 95 % of classified frames.
 
-Not measured: an empty room in this profile. The false-alarm rate of this rule is unknown. A second, weaker
-still target appeared 0.7 to 1 m behind the seated person. Its cause is unknown.
+Not measured: an empty room in this profile. The false-alarm rate of this rule is unknown.
+
+### Echoes of a still body
+
+One still person gives more than one still target. Measured on 2026-12-16 (`presence_8hz`, one person in the
+room by his own statement, 903 s, 891 updates):
+
+| Still target | Slow-motion power, mean dB over median | Static return, dB over median | In updates |
+|---|---|---|---|
+| 2.51 m, 13° to 26° | 28.9 | +16.5 | 100 % |
+| 3.57 m, −3.6° | 24.1 | +6.8 | 96 % |
+| 4.72 m, 0° | 24.6 | −6.6 | 100 % |
+
+- The target at 4.72 m has no static return: nothing reflective stands there, but the motion shows there.
+- The targets at 3.57 m and 4.72 m move together: the coherence of their band-passed signals has a median of
+  0.83, against 0.24 for the same signals shifted by half a window. Pairs with the target at 2.51 m have 0.38
+  against 0.20, so they are not clearly the same signal.
+- The repeat rate (19.6 to 20.1 per minute) shows at the far targets, not at the nearest one. The capture of
+  14 Dec showed the same: a repeating motion about 1 m behind the strongest target of one seated person.
+- The spacing is 1.06 m and 1.15 m. No power is at 1.19 m, so the far targets are not range multiples of a
+  near one. The path that makes them is not identified.
+
+Rule (`mark_echoes`, `still_echo_deg` = 35°): going from near to far, a still target that has a nearer still
+target within 35° of its direction is an `echo` of that body. An echo is shown, and it is not a person, not
+a parked place and not a stay in the journal. When the body shows no repeat rate and its echo does, the body
+carries it as `echo_repeat_per_min`.
+
+On that recording the people estimate was 3 in 99 % of the updates without the rule and 1 in 100 % with it
+(92 % at 30°). **Limits.** The angle was chosen on this one recording, and the test is on the same
+recording. Two still people in one direction within 35° now count as one, and no recording with two people
+exists to measure how often that happens. Whether the far targets are echoes of the person or objects
+that move by themselves (a fan, a curtain) is not decided: an empty-room recording would decide it.
 
 ## Step 4: a repeating motion, from the cell's complex signal
 

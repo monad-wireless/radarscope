@@ -26,6 +26,12 @@
     max_gb = 120
     min_free_gb = 20                          # free space to keep on the disk of the archive
 
+    [database]                                # push the activity journal to PostgreSQL + MobilityDB; off without a url
+    url = ""                                  # or the RADARSCOPE_DATABASE_URL environment variable, which wins.
+                                              # postgresql://user:password@host:5432/dbname
+    floor = ""                                # the floor of the database whose frame the room plan is in
+    source = ""                               # this radar's name in the database; empty: /radarscope/<hostname>
+
     [classifier]                            # any field of pipeline.Settings
     motion_db = 18.0
 """
@@ -59,14 +65,20 @@ class Config:
     archive_max_days: float = 30.0
     archive_max_gb: float = 120.0
     archive_min_free_gb: float = 20.0
+    database_url: str = ""  # empty: the activity journal stays on disk only
+    database_floor: str = ""
+    database_source: str = ""
     settings: Settings = field(default_factory=Settings)
 
 
 def load_config(path: Path | None) -> Config:
     if path is None:
-        return Config(token=os.environ.get("RADARSCOPE_TOKEN", ""))
+        return Config(token=os.environ.get("RADARSCOPE_TOKEN", ""), database_url=os.environ.get("RADARSCOPE_DATABASE_URL", ""))
     raw = tomllib.loads(path.read_text())
-    known = {"source", "profile", "server", "recording", "archive", "classifier"}
+    known = {"source", "profile", "server", "recording", "archive", "classifier", "database"}
+    db = raw.get("database", {})
+    if extra := set(db) - {"url", "floor", "source"}:
+        raise ValueError(f"unknown [database] keys: {sorted(extra)}")
     if extra := set(raw) - known:
         raise ValueError(f"unknown config sections: {sorted(extra)}")
     arc = raw.get("archive", {})
@@ -96,5 +108,8 @@ def load_config(path: Path | None) -> Config:
         archive_max_days=limits["max_days"],
         archive_max_gb=limits["max_gb"],
         archive_min_free_gb=limits["min_free_gb"],
+        database_url=os.environ.get("RADARSCOPE_DATABASE_URL", db.get("url", "")),
+        database_floor=db.get("floor", ""),
+        database_source=db.get("source", ""),
         settings=Settings(**cls),
     )

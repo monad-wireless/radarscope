@@ -14,6 +14,7 @@ dependencies = [
 
 [project.optional-dependencies]
 scan = ["trimesh>=4", "pillow>=10"]  # only for `radarscope scan`: reading a GLB, OBJ or PLY file
+postgres = ["psycopg[binary]>=3.2"]  # only for the database sink ([database] in the config)
 
 [project.scripts]
 radarscope = "radarscope.cli:main"

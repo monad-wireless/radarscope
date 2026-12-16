@@ -94,6 +94,33 @@ class Journal:
                 break
         return out
 
+    def after(self, seq: int, limit: int = 500) -> list[dict]:
+        """The events with a number above ``seq``, oldest first, at most ``limit``.
+
+        From memory when memory reaches back that far, else from the files: a follower that was away
+        for a long time (a database that was down) still gets every event.
+        """
+        if seq >= self.sequence:
+            return []
+        if self.recent and (self.recent[0]["seq"] <= seq + 1 or self.directory is None):
+            return [ev for ev in self.recent if ev["seq"] > seq][:limit]
+        out: list[dict] = []
+        if self._fh is not None:
+            self._fh.flush()
+        for p in sorted(self.directory.glob("*.jsonl")) if self.directory is not None and self.directory.exists() else []:
+            try:
+                for line in p.read_text().splitlines():
+                    if not line.strip():
+                        continue
+                    ev = json.loads(line)
+                    if ev.get("seq", 0) > seq:
+                        out.append(ev)
+                        if len(out) >= limit:
+                            return out
+            except (OSError, ValueError) as e:
+                log.warning("skipped the rest of %s: %s", p.name, e)
+        return out
+
     def summary(self, hours: float = 24.0, open_stays: list[dict] | None = None, now: float | None = None) -> dict:
         """Totals over the last ``hours`` from the events in memory: stay time per place, paths between places."""
         now = time.time() if now is None else now

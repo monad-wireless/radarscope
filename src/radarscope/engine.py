@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +20,7 @@ from .analysis import recording_profile
 from .archive import Archive
 from .events import EventBus, LatencyStats
 from .journal import Journal
+from .pgsink import Db, PgSink
 from .pipeline import Pipeline, Settings, State
 from .profile import CLASSIFYING, DEFAULT, PACKAGED, Profile
 from .protocol import PacketError, parse_packet
@@ -46,6 +47,8 @@ class Engine:
     room_save_s: float = 60.0
     defer_still: bool = True  # live streams: compute still targets off the frame path
     archive: Archive | None = None  # every live frame, in segments with a retention limit; None: off
+    # (source name, floor, connect): push the activity journal to a database; None: the journal stays on disk only
+    database: tuple[str, str | None, Callable[[], Awaitable[Db]]] | None = None
 
     def __post_init__(self) -> None:
         self._prune: asyncio.Future | None = None
@@ -58,6 +61,7 @@ class Engine:
         self.scene = Scene(self.state_dir)
         self.activity = Activity(self.scene)
         self.journal = Journal(self.state_dir / "events" if self.state_dir else None)
+        self.sink = PgSink(self.journal, self.database[0], self.database[1], self.database[2]) if self.database else None
         self.subscribers: set[asyncio.Queue[dict]] = set()
         self.status: dict = {"source": None, "mode": "replay" if self.replay else "live", "profile": self.profile_name,
                              "up": False, "error": None, "fps": 0.0, "bad_packets": 0, "replay_file": None}
@@ -88,14 +92,15 @@ class Engine:
 
     def labels(self, state: State) -> dict:
         """The scene in one object: what a consumer that wants labels, not data, reads."""
-        stills = [t for t in state.targets if t.kind == "still"]
+        stills = [t for t in state.targets if t.kind == "still" and not t.echo]  # a consumer of labels gets bodies, not echoes
         return {
             "t": state.t, "frame_number": state.frame_number, "config_id": self.pipeline.profile.config_id,
             "mode": self.status["mode"], "ready": state.ready, "scene": state.scene, "people": state.people,
             "tracks": [{k: v for k, v in t.items() if k != "trail"} for t in state.tracks],
             "parked": state.parked,
             "still": [{"x": t.x, "y": t.y, "range_m": t.range_m, "azimuth_deg": t.azimuth_deg, "strength_db": t.strength,
-                       "dwell_s": t.dwell_s, "repeat_per_min": t.breath_per_min, "repeat_score": t.breath_quality} for t in stills],
+                       "dwell_s": t.dwell_s, "repeat_per_min": t.breath_per_min or t.echo_repeat_per_min,
+                       "repeat_score": t.breath_quality} for t in stills],
             "quality": {"fps": self.status["fps"], "lost_frames": state.lost_frames, "bad_packets": self.status["bad_packets"],
                         "radar": state.radar, "service_latency": self.latency.summary()},
         }
@@ -232,7 +237,7 @@ class Engine:
                             job, self.pipeline.still_job = self.pipeline.still_job, None
                             still_task = asyncio.create_task(self._still(self.pipeline, job))
                         if mode == "live":
-                            self.room.add(frame, [t for t in state.targets if t.kind == "still"])
+                            self.room.add(frame, [t for t in state.targets if t.kind == "still" and not t.echo])
                             if self.room.frames % save_every == 0:
                                 await asyncio.to_thread(self.save_room)
                         self.last = state
@@ -263,6 +268,8 @@ class Engine:
                             msg["activity"] = [{k: v for k, v in ev.items() if k != "line"} for ev in happened]
                             for ev in happened:
                                 self.bus.emit("activity", ev, ev["t"])
+                            if self.sink is not None:
+                                self.sink.notify()  # sets a flag: the loop never waits for the database
                         self._publish(msg)
                         self.bus.emit("frame", {"t": state.t, "frame_number": state.frame_number, "config_id": profile.config_id,
                                                 "scene": state.scene, "people": state.people, "points": state.points,

@@ -165,16 +165,16 @@ class Activity:
 
         # still targets: stays
         for tg in state.targets:
-            if tg.kind != "still":
-                continue
+            if tg.kind != "still" or tg.echo:
+                continue  # an echo is a second return of a body that has its own stay
             w = self._where(tg.x, tg.y)
             key = w["piece"] or f"{w['room'] or 'radar'}:{round(w['xy'][0] * 2) / 2:.1f},{round(w['xy'][1] * 2) / 2:.1f}"
             stay = self.stays.get(key)
             if stay is None:
                 stay = self.stays[key] = _Stay(key, t - (tg.dwell_s or 0.0), w, t)
             stay.last_t = t
-            if tg.breath_per_min:
-                stay.rates.append(tg.breath_per_min)
+            if tg.breath_per_min or tg.echo_repeat_per_min:  # the body's own return, or an echo of it
+                stay.rates.append(tg.breath_per_min or tg.echo_repeat_per_min)
             stay.strength.append(tg.strength)
             if not stay.open and t - stay.t0 >= self.stay_min_s:
                 stay.open = True

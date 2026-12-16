@@ -162,6 +162,25 @@ def test_a_person_edits_a_piece_and_the_stored_scan_stays(tmp_path: Path):
         scene_.edit_part("Wall_0", {"dx": 1.0})  # only furniture moves
 
 
+def test_a_still_target_behind_a_nearer_one_is_its_echo_and_not_a_person():
+    from radarscope.pipeline import mark_echoes
+
+    def still(r: float, az: float, rate: float | None = None) -> Target:
+        return Target("still", r, az, 0.0, r, None, 25.0, breath_per_min=rate)
+
+    # what one seated person gave on 2026-12-16: a body, and two more returns behind it
+    one = [still(3.57, -3.6, 19.7), still(4.72, 0.0), still(2.51, 25.9)]
+    mark_echoes(one, 35.0)
+    assert [t.echo for t in one] == [True, True, False]  # the nearest is the body; the far one is in the middle one's direction
+    assert one[2].echo_repeat_per_min == 19.7  # the body shows no rate, its echo does: the body takes it along
+    two = [still(2.0, -30.0), still(2.6, 30.0)]
+    mark_echoes(two, 35.0)
+    assert [t.echo for t in two] == [False, False]  # two directions: two bodies
+    off = [still(2.0, 0.0), still(3.0, 0.0)]
+    mark_echoes(off, 0.0)
+    assert [t.echo for t in off] == [False, False]  # 0 turns the rule off
+
+
 def test_activity_follows_a_walk_to_the_sofa_and_the_journal_keeps_it(tmp_path: Path):
     from radarscope.activity import Activity
     from radarscope.journal import Journal

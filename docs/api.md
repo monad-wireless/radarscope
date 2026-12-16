@@ -270,7 +270,7 @@ No event says who a body is, and none is a posture or an activity class.
 
 | Request | Answer |
 |---|---|
-| `GET /api/activity?limit=100&since=<unix>&kinds=path,stay_end&lines=false` | `events` newest first (from memory: the newest 5000), `counts` since the service started, `write_errors`, `directory`. `lines=true` adds the `line` of each path |
+| `GET /api/activity?limit=100&since=<unix>&kinds=path,stay_end&lines=false` | `events` newest first (from memory: the newest 5000), `counts` since the service started, `write_errors`, `directory`, `database` (null without a database: else `source`, `floor`, `connected`, `cursor`, `lag_events`, `pushed`, `rejected`, `errors`, `last_error`, `halted`). `lines=true` adds the `line` of each path |
 | `GET /api/activity/summary?hours=24` | `paths`, `path_length_m`, `stays[]` (`place`, `room`, `piece`, `stays`, `seconds`), `moves[]` (`move`, `count`), `open_stays[]` |
 
 The same events go out on the service API as CloudEvents of type `dev.radarscope.activity.v1`, and in a

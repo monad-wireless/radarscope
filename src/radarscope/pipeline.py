@@ -72,6 +72,13 @@ class Settings:
     trail_gap_s: float = 3.0  # a trail ends after this long without a mover
     track_jump_m: float = 1.2  # a mover this far from the track starts a new track
     parked_s: float = 45.0  # how long a place where a track ended counts as a person without other evidence
+    # A still target behind a nearer one within this angle is a second return of the same body, not a person.
+    # Measured 2026-12-16, one person, 15 min: three still targets (2.51, 3.57, 4.72 m, up to 30 deg apart) in
+    # 92 % of the updates; the one at 4.72 m had no static return and moved with the one at 3.57 m (coherence
+    # 0.83, 0.24 by chance). On that recording the people estimate was 1 in 0 % of the 891 updates without the
+    # rule, in 92 % at 30 deg and in 100 % at 35 deg. One recording, and the angle was chosen on it. 0 turns
+    # the rule off. Cost: two still people in one direction count as one.
+    still_echo_deg: float = 35.0
 
 
 @dataclass
@@ -92,6 +99,11 @@ class Target:
     width: float | None = None
     trail: list[list[float]] | None = None
     dwell_s: float | None = None  # still: seconds this place has held a still target without a break
+    # still: True when a nearer still target is in the same direction (Settings.still_echo_deg). Then this one
+    # counts as a second return of that body, and it is shown but not counted as one more person.
+    echo: bool = False
+    # still, not an echo: the repeat rate of an echo of this body, when the body's own return shows none
+    echo_repeat_per_min: float | None = None
 
 
 @dataclass
@@ -113,6 +125,27 @@ class State:
 
     def to_json(self) -> dict:
         return asdict(self)
+
+
+def mark_echoes(stills: list[Target], echo_deg: float) -> None:
+    """Mark each still target that has a nearer still target in its direction as an echo of that body.
+
+    A wave that reaches a body by a longer way (off a wall, or twice between the body and a surface) gives a
+    second return of the same motion at a greater distance. The nearest return in a direction is the body. A
+    body's own return often shows no repeat rate while its echo does, so the body takes the echo's rate along.
+    """
+    if echo_deg <= 0:
+        return
+    seen: list[tuple[Target, Target]] = []  # (a nearer target, the body it belongs to)
+    for t in sorted(stills, key=lambda q: q.range_m):
+        # an echo of an echo is in the echo's direction, so the test is against every nearer target, not only the bodies
+        body = next((b for q, b in seen if abs(q.azimuth_deg - t.azimuth_deg) <= echo_deg), None)
+        seen.append((t, body if body is not None else t))
+        if body is None:
+            continue
+        t.echo = True
+        if body.breath_per_min is None and body.echo_repeat_per_min is None and t.breath_per_min is not None:
+            body.echo_repeat_per_min = t.breath_per_min
 
 
 def moving_points(points: np.ndarray, speed_min: float, r_min: float, leak_range: float) -> tuple[np.ndarray, np.ndarray]:
@@ -350,6 +383,8 @@ class Pipeline:
             # places that held a still target stay as parked places, so that person does not vanish for the
             # 12 s the window needs. A track that starts there (the person walks away) removes the place.
             for t in self._stills:
+                if t.echo:
+                    continue  # an echo is not a place where a body is
                 if all(np.hypot(t.x - p["x"], t.y - p["y"]) > 1.0 for p in self.parked):
                     self.parked.append({"x": t.x, "y": t.y, "since": frame.t_host, "id": 0})
             self._stills, self._last_stills, self.still_result = [], [], None  # a result from before the mover is stale
@@ -385,7 +420,9 @@ class Pipeline:
                        and not any(abs(float(np.hypot(p["x"], p["y"])) - t.range_m) <= 0.5 for t in stills)]
         # A still target within 0.8 m of a track is that person, not one more. One beyond 50 deg is at the edge
         # of the antenna's view, where the 8-antenna beam is widest: shown, not counted.
-        apart = [t for t in stills if abs(t.azimuth_deg) <= 50 and all(np.hypot(t.x - k["x"], t.y - k["y"]) > 0.8 for k in real)]
+        # An echo is a second return of a body that is already counted.
+        apart = [t for t in stills if not t.echo and abs(t.azimuth_deg) <= 50
+                 and all(np.hypot(t.x - k["x"], t.y - k["y"]) > 0.8 for k in real)]
         people = len(real) + len(apart) + len(self.parked) if self.classify else 0
         if movers and not real:
             people = max(people, 1)
@@ -432,4 +469,5 @@ class Pipeline:
                 }
             out.append(t)
         self._repeating = repeating
+        mark_echoes(out, s.still_echo_deg)
         return out, micro_db, breath

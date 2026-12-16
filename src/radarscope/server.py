@@ -137,14 +137,19 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         task = asyncio.create_task(engine.run())
+        # the database sink follows the journal beside the radar loop, and retries by itself
+        push = asyncio.create_task(engine.sink.run()) if engine.sink is not None else None
         try:
             yield
         finally:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+            for t in (task, push):
+                if t is None:
+                    continue
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
             if engine.recorder.active:
                 engine.recorder.stop()
             if engine.archive is not None:
@@ -225,6 +230,17 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
             "# HELP radarscope_archive_removed_total Segments removed by the retention limits.",
             "# TYPE radarscope_archive_removed_total counter",
             f"radarscope_archive_removed_total {engine.archive.removed if engine.archive else 0}",
+            "# HELP radarscope_journal_events_total Activity journal entries since the service started.",
+            "# TYPE radarscope_journal_events_total counter",
+            *[f'radarscope_journal_events_total{{kind="{k}"}} {n}' for k, n in engine.journal.counts.items()],
+            "# HELP radarscope_database_connected 1 while the database sink holds a connection (0 also when no database is configured).",
+            "# TYPE radarscope_database_connected gauge",
+            f"radarscope_database_connected {int(bool(engine.sink and engine.sink.connected))}",
+            "# HELP radarscope_database_lag_events Journal entries that the database does not hold yet.",
+            "# TYPE radarscope_database_lag_events gauge",
+            f"radarscope_database_lag_events {(engine.sink.status()['lag_events'] or 0) if engine.sink else 0}",
+            "# HELP radarscope_database_errors_total Failed tries of the database sink.", "# TYPE radarscope_database_errors_total counter",
+            f"radarscope_database_errors_total {engine.sink.errors if engine.sink else 0}",
             "# HELP radarscope_scene 1 for the scene the classifier reports on the live sensor.", "# TYPE radarscope_scene gauge",
         ]
         now = last.scene if last and live and st["up"] else None
@@ -415,7 +431,8 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
         want = {k for k in (kinds or "").split(",") if k} or None
         j = engine.journal
         return {"events": j.events(max(1, min(limit, 5000)), since, want, lines), "counts": j.counts, "write_errors": j.write_errors,
-                "directory": str(j.directory) if j.directory else None}
+                "directory": str(j.directory) if j.directory else None,
+                "database": engine.sink.status() if engine.sink is not None else None}
 
     @app.get("/api/activity/summary")
     async def activity_summary(hours: float = 24.0) -> dict:

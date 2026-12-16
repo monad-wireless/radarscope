@@ -143,6 +143,47 @@ walks with their line on the floor, stays with their place and length (`docs/api
 a few hundred bytes per event and nothing removes them. A replay writes nothing. A write error is logged,
 counted in `GET /api/activity` (`write_errors`), and does not stop the radar loop.
 
+## Database (PostgreSQL with MobilityDB)
+
+The service can push the activity journal into a database, so that walks and stays can be queried
+with SQL beside a floor plan. A walk becomes a `tgeompoint`, a stay a point with a time span.
+
+1. The owner of the database creates the tables. `radarscope db-schema` prints the SQL
+   (`src/radarscope/sql/radar_schema.sql`). It needs PostGIS, MobilityDB and SRID 900010.
+2. Give the service a role that can only add rows:
+   `GRANT USAGE ON SCHEMA trajectory TO radarscope; GRANT SELECT, INSERT ON trajectory.radar_event,
+   trajectory.radar_path, trajectory.radar_stay TO radarscope;`
+3. Install the driver: `uv sync --extra postgres`.
+4. Configure it:
+
+```toml
+[database]
+url = "postgresql://radarscope:<password>@<host>:5432/<database>"   # or RADARSCOPE_DATABASE_URL, which wins
+floor = "radar-living-room-1"   # the floor of the database whose frame the room plan is in
+source = ""                     # this radar's name in the tables; empty: /radarscope/<hostname>
+```
+
+The journal on disk stays the record. The sink asks the database for the highest entry number it
+holds for this source, reads the journal after it, and inserts. So the first push, a push after an
+outage and a push of a new event are the same path, and a database that was away for a week gets the
+whole week. Every insert is `ON CONFLICT DO NOTHING`: a repeated push changes nothing. The radar loop
+never waits for the database.
+
+| What you see in `GET /api/activity` -> `database` | Meaning |
+|---|---|
+| `connected: true`, `lag_events: 0` | The database holds every journal entry |
+| `connected: false`, `last_error` set | No connection now. The sink tries again, first after 10 s, then with a longer pause up to 5 min |
+| `rejected` above 0 | The database refused the typed row of an entry (the reason is in the service log). The entry is in `radar_event` with `rejected = true` |
+| `halted` set | The database holds a higher entry number than the journal: the journal directory was reset. Set a new `source` name and restart |
+
+Coordinates: the plan is in metres, the tables in centimetres (SRID 900010), the same frame. A floor with
+the plan's rooms as cells must be in that frame too, or a spatial join with a room is wrong.
+
+Metrics: `radarscope_database_connected`, `radarscope_database_lag_events`, `radarscope_database_errors_total`.
+
+Test against a real database: set `RADARSCOPE_TEST_DATABASE_URL` to a DISPOSABLE PostGIS + MobilityDB
+(the test drops and creates the three tables) and run `uv run --extra postgres pytest tests/test_pgsink.py`.
+
 ## Troubleshooting
 
 | Symptom | Cause | Action |
