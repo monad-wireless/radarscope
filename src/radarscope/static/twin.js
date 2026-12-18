@@ -231,7 +231,10 @@ function buildRadarRig() {
   P.points = new THREE.Points(pg, new THREE.PointsMaterial({size: 0.08, map: T.dot, vertexColors: true, transparent: true, depthWrite: false, sizeAttenuation: true}));
   P.points.frustumCulled = false;
   P.bodies = new THREE.Group(); P.cells = new THREE.Group(); P.image = new THREE.Group(); P.reflect = new THREE.Group();
-  R.add(board, line(seg, C.radar, 0.7), P.rings, P.image, P.cells, P.reflect, P.points, P.bodies);
+  // what the radar sees now turns with the rotor; the room model was built at 0 deg and stays there
+  P.live = new THREE.Group();
+  P.live.add(board, line(seg, C.radar, 0.7), P.rings, P.points, P.bodies);
+  R.add(P.live, P.image, P.cells, P.reflect);
   P.world = new THREE.Group(); T.scene.add(P.world);  // what is stored in the plan's frame: journal paths, radar-to-surface lines
   applyPose(); drawSlow();
 }
@@ -359,7 +362,7 @@ function drawLive() {
     }
     for (const t of m.targets || []) if (t.kind === "still") {
       if (t.echo || t.regular) { ring(t.x, t.y, 0.14, C.static, 0.5); continue; }  // a second return of a body, or a machine: a faint mark, no person
-      const rate = t.breath_per_min || t.echo_repeat_per_min, color = rate ? C.still : C.presence, pl = place(...scan.toPlan(t.x, t.y));
+      const rate = t.breath_per_min || t.echo_repeat_per_min, color = rate ? C.still : C.presence, pl = place(...scan.toPlan(...scan.turnXY(t.x, t.y, turnNow())));
       S.pulse.push({mesh: ring(t.x, t.y, 0.26, color), rate: rate || 0});
       const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, Math.max(0.01, -z), 8), new THREE.MeshBasicMaterial({color, transparent: true, opacity: 0.6, depthWrite: false}));
       beam.rotation.x = Math.PI / 2; beam.position.set(t.x, t.y, z / 2); P.bodies.add(beam);
@@ -369,6 +372,7 @@ function drawLive() {
     for (const p of m.parked || []) ring(p.x, p.y, 0.2, C.presence, 0.45);
   }
   if (lit.size !== S.lit.size || [...lit].some(i => !S.lit.has(i))) { S.lit = lit; S.fixedKey = ""; }
+  P.live.rotation.z = scan.turnLocal(turnNow());  // the room model's layers stay at 0 deg
   S.dirty = true;
 }
 
@@ -418,6 +422,9 @@ function planFit(c) {
 }
 const PX = x => S.planView.ox + x * S.planView.k, PY = y => S.planView.oy - y * S.planView.k;
 const at = (x, y) => { const v = scan.toPlan(x, y); return [PX(v[0]), PY(v[1])]; };
+// the newest frame's rotor turn (0 without a rotor): live data is in the turned radar's frame
+const turnNow = () => S.last?.rotor?.turn_deg || 0;
+const atLive = (x, y) => at(...scan.turnXY(x, y, turnNow()));
 
 // Everything on the plan that does not change with a radar frame, drawn once into its own canvas.
 function drawFixed() {
@@ -509,23 +516,23 @@ function drawPlan() {
   g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, c.width, c.height); g.drawImage(S.fixed, 0, 0);
   g.setTransform(V.d, 0, 0, V.d, 0, 0);
   if (!m) return;
-  if (L.points) for (const frame of S.trail) for (const q of frame) { const v = at(q[0], q[1]); g.fillStyle = q[5] ? "rgba(213,94,0,.8)" : "rgba(110,124,150,.45)"; g.fillRect(v[0] - 1.5, v[1] - 1.5, 3, 3); }
+  if (L.points) for (const frame of S.trail) for (const q of frame) { const v = atLive(q[0], q[1]); g.fillStyle = q[5] ? "rgba(213,94,0,.8)" : "rgba(110,124,150,.45)"; g.fillRect(v[0] - 1.5, v[1] - 1.5, 3, 3); }
   if (!L.tracks) return;
   g.textAlign = "left"; g.textBaseline = "middle"; g.font = "600 11px system-ui";
   for (const t of m.tracks || []) {
-    const col = trackColor(t.id), v = at(t.x, t.y);
+    const col = trackColor(t.id), v = atLive(t.x, t.y);
     g.globalAlpha = t.shadow ? 0.35 : 1; g.strokeStyle = col; g.lineWidth = 2; g.beginPath();
-    (t.trail || []).forEach((q, i) => { const u = at(q[0], q[1]); i ? g.lineTo(...u) : g.moveTo(...u); }); g.stroke();
+    (t.trail || []).forEach((q, i) => { const u = atLive(q[0], q[1]); i ? g.lineTo(...u) : g.moveTo(...u); }); g.stroke();
     g.fillStyle = col; g.beginPath(); g.arc(v[0], v[1], 7, 0, 7); g.fill();
-    g.lineWidth = 3; g.beginPath(); g.moveTo(...v); g.lineTo(...at(t.x + t.vx, t.y + t.vy)); g.stroke();
+    g.lineWidth = 3; g.beginPath(); g.moveTo(...v); g.lineTo(...atLive(t.x + t.vx, t.y + t.vy)); g.stroke();
     g.fillStyle = css("--ink"); g.fillText(`#${t.id}`, v[0] + 10, v[1] - 9); g.globalAlpha = 1;
   }
   for (const t of m.targets || []) if (t.kind === "still") {
-    const v = at(t.x, t.y);
+    const v = atLive(t.x, t.y);
     if (t.echo || t.regular) { g.strokeStyle = C.static; g.lineWidth = 1; g.setLineDash([2, 2]); g.beginPath(); g.arc(v[0], v[1], 5, 0, 7); g.stroke(); g.setLineDash([]); continue; }
     g.strokeStyle = t.breath_per_min || t.echo_repeat_per_min ? C.still : C.presence; g.lineWidth = 2.5; g.beginPath(); g.arc(v[0], v[1], 9, 0, 7); g.stroke();
   }
-  for (const q of m.parked || []) { const v = at(q.x, q.y); g.setLineDash([3, 3]); g.strokeStyle = C.presence; g.lineWidth = 1.5; g.beginPath(); g.arc(v[0], v[1], 9, 0, 7); g.stroke(); g.setLineDash([]); }
+  for (const q of m.parked || []) { const v = atLive(q.x, q.y); g.setLineDash([3, 3]); g.strokeStyle = C.presence; g.lineWidth = 1.5; g.beginPath(); g.arc(v[0], v[1], 9, 0, 7); g.stroke(); g.setLineDash([]); }
 }
 
 // ---- the menu, and the tools that change the plan ----------------------------------------------

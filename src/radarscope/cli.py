@@ -73,7 +73,17 @@ def _engine(cfg: Config, loop_source: bool = True, profile_name: str | None = No
         ) if keep_room and cfg.archive_enabled and not cfg.demo else None,
         # only the service pushes, and only a real sensor: a demo would push its recordings as if they happened now
         database=_database(cfg) if keep_room and cfg.database_url and not cfg.demo else None,
+        # only the service turns the radar; a demo turns a rotor in memory, so the API and the app can be tried
+        rotor=_rotor(cfg) if keep_room and cfg.rotor.enabled else None,
     )
+
+
+def _rotor(cfg: Config):  # noqa: ANN202
+    from .rotor import FakeLink, Rotor, SerialLink
+
+    state = Path(cfg.recording_dir) / ("_state_demo" if cfg.demo else "_state") / "rotor.json"
+    link = FakeLink() if cfg.demo else SerialLink(cfg.rotor.port)
+    return Rotor(link, cfg.rotor, state_path=state, min_dwell_s=cfg.settings.min_window_s)
 
 
 def _database(cfg: Config):  # noqa: ANN202

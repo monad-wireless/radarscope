@@ -9,6 +9,20 @@ the tag otherwise.
 
 ### Added
 
+- **Pan rotor** (`rotor.py`, `[rotor]` in the config, off by default). An ESP32-C5 under the radar turns it
+  (firmware `rotor-fw` 0.2 in monad-knowledge `infra/hardware/radar-mount/`). `GET /api/v1/rotor`,
+  `PUT`/`DELETE /api/v1/rotor/schedule` (ETag, If-Match), `POST /api/v1/rotor/{home,goto,stop}`. A schedule is
+  `manual` or `sectors`: tours of the sectors with a dwell at each, back to back or one tour every
+  `cycle_every_s` with a rest between, optional hold while a body is tracked, homing every N tours. Live frames
+  and `labels` carry the rotor's pose (`rotor`). Each settled arrival starts a new pipeline window. The room
+  model and the activity journal take only settled frames at 0 deg (the stored pose), and the journal only once
+  the new window is ready. On a return to 0 deg the journal first closes what the time away ended
+  (`Activity.suspend`): walks end at their last seen point, stays end when the gap passed 20 s, and unwatched
+  time does not count toward `vacant`. Recording and archive sidecars get a `rotor` list of angle changes; the
+  archive rewrites its sidecar at each change, so a crash keeps them. Event type
+  `rotor` (opt-in), metrics `radarscope_rotor_*`. The Live view turns the live layers by the rotor's angle.
+  Tested against an in-memory copy of the firmware's protocol only: no rotor has run with it.
+
 - **A machine is not a person.** A still target whose cycles are even (lengths within 3 %, heights within 6 %,
   at least 5 cycles in 60 s) is marked `regular`: shown as a faint mark, not counted in `people`, not a stay,
   not a parked place, and a person behind it is no longer its echo. Still targets also carry `move_mm`,

@@ -20,6 +20,9 @@
     POST   /api/room/annotations           {"label": "...", "x": .., "y": .., "z": ..}: name a place
     DELETE /api/room/annotations/{id}
     WS     /ws                             "hello" at each stream start, then one "frame" per radar frame
+    GET    /api/v1/rotor                   the pan rotor: state, pose, schedule (ETag), counters; 404 without a rotor
+    PUT    /api/v1/rotor/schedule          manual | sectors, dwell, periodicity (If-Match); DELETE: back to the config file
+    POST   /api/v1/rotor/{home,goto,stop}  202 and the state; follow the "rotor" events
 
 When a token is configured, every POST and DELETE needs the header ``X-Radarscope-Token``.
 Reading stays open: the stream holds no credentials, and a viewer must work on a wall display.
@@ -48,6 +51,7 @@ from .engine import Engine
 from .events import TYPES, parse_types
 from .pipeline import SCENES
 from .profile import PACKAGED, Profile, ProfileError, parse_profile
+from .rotor import LIMIT_DEG, MODES, ORDERS, RotorError, Schedule
 from .scene import Pose
 
 STATIC = Path(__file__).parent / "static"
@@ -120,6 +124,31 @@ class Annotation(BaseModel):
     z: float = Field(ge=-20, le=20)
 
 
+class ScheduleModel(BaseModel):
+    """What the rotor does by itself. Every field is optional; an absent field takes its default."""
+
+    model_config = ConfigDict(extra="forbid")
+    mode: str = Field("manual", pattern=f"^({'|'.join(MODES)})$", description="manual: API commands only. sectors: tours of the sectors.")
+    sectors: list[float] = Field([-60.0, 0.0, 60.0], min_length=1, max_length=24,
+                                 description=f"Angles of one tour (deg, |a| <= {LIMIT_DEG:g}). 0 is the pose stored in the scene.")
+    order: str = Field("pingpong", pattern=f"^({'|'.join(ORDERS)})$",
+                       description="pingpong: every other tour backwards. cycle: always as listed.")
+    dwell_s: float = Field(60.0, description="Still time at each sector after settling. At least the pipeline's warm-up.")
+    settle_s: float = Field(1.0, ge=0, le=30, description="After a move, before frames count as still.")
+    cycle_every_s: float = Field(0.0, ge=0,
+                                 description="0: tours back to back. > 0: rest at rest_deg and start one tour every this many seconds.")
+    rest_deg: float = Field(0.0, ge=-LIMIT_DEG, le=LIMIT_DEG, description="Where the rotor waits between tours.")
+    home_every_cycles: int = Field(20, ge=0, le=10000,
+                                   description="Home again after this many tours; 0: only when the position is unknown.")
+    hold_while_tracking_s: float = Field(0.0, ge=0, le=3600,
+                                         description="> 0: stay on a sector while a body is tracked, up to this much longer.")
+
+
+class GotoRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    deg: float = Field(ge=-LIMIT_DEG, le=LIMIT_DEG, description="Absolute angle. 0 is the hall edge and the stored scene pose.")
+
+
 class Revalidated(StaticFiles):
     """The app's files, each with ``Cache-Control: no-cache``.
 
@@ -139,10 +168,12 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
         task = asyncio.create_task(engine.run())
         # the database sink follows the journal beside the radar loop, and retries by itself
         push = asyncio.create_task(engine.sink.run()) if engine.sink is not None else None
+        # the rotor keeps its link open and runs its schedule beside the radar loop
+        turn = asyncio.create_task(engine.rotor.run()) if engine.rotor is not None else None
         try:
             yield
         finally:
-            for t in (task, push):
+            for t in (task, push, turn):
                 if t is None:
                     continue
                 t.cancel()
@@ -249,6 +280,21 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
         for kind in ("moving", "still"):
             n = sum(1 for t in last.targets if t.kind == kind) if last and live and st["up"] else 0
             lines.append(f'radarscope_targets{{kind="{kind}"}} {n}')
+        if engine.rotor is not None:
+            r = engine.rotor.state
+            lines += [
+                "# HELP radarscope_rotor_connected 1 while the rotor's link is open.", "# TYPE radarscope_rotor_connected gauge",
+                f"radarscope_rotor_connected {int(r['connected'])}",
+                "# HELP radarscope_rotor_homed 1 while the rotor knows its angle.", "# TYPE radarscope_rotor_homed gauge",
+                f"radarscope_rotor_homed {int(r['homed'])}",
+                "# HELP radarscope_rotor_moving 1 while the rotor turns.", "# TYPE radarscope_rotor_moving gauge",
+                f"radarscope_rotor_moving {int(engine.rotor.pose()['moving'])}",
+                "# HELP radarscope_rotor_deg The rotor's angle (firmware degrees; NaN when unknown).", "# TYPE radarscope_rotor_deg gauge",
+                f"radarscope_rotor_deg {r['deg'] if r['deg'] is not None else 'NaN'}",
+            ]
+            for key in ("moves", "homes", "errors", "connects"):
+                lines += [f"# HELP radarscope_rotor_{key}_total Rotor {key} since the service started.",
+                          f"# TYPE radarscope_rotor_{key}_total counter", f"radarscope_rotor_{key}_total {engine.rotor.counters[key]}"]
         return "\n".join(lines) + "\n"
 
     @app.get("/api/status")
@@ -278,6 +324,7 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
             "settings": asdict(engine.settings),
             "recording_dir": str(rec_dir),
             "archive": await asyncio.to_thread(engine.archive.info) if engine.archive else {"enabled": False},
+            "rotor": engine.rotor.info() if engine.rotor is not None else {"enabled": False},
         }
 
     @app.post("/api/live", dependencies=[Depends(writer)])
@@ -485,6 +532,9 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
                                  "not validated against a head count",
                        "repeat_per_min": "rate of a repeating slow motion; a candidate for breathing, not confirmed"},
             "token_required": bool(token),
+            "rotor": {"enabled": engine.rotor is not None, "limit_deg": LIMIT_DEG, "modes": list(MODES), "orders": list(ORDERS),
+                      "schedule_fields": ScheduleModel.model_json_schema()["properties"],
+                      "min_dwell_s": engine.settings.min_window_s, "control": "/api/v1/rotor"},
         }
 
     @app.get("/api/v1/config")
@@ -520,6 +570,65 @@ def create_app(engine: Engine, token: str = "") -> FastAPI:
         """The newest labels event, for a client that polls."""
         ev = engine.bus.latest("labels")
         return JSONResponse(ev) if ev else problem(503, "No labels yet", "no frame was classified since the service started")
+
+    # -- rotor: read its state, change its schedule, move it ---------------------------------------
+
+    def no_rotor() -> JSONResponse:
+        return problem(404, "No rotor", "this service runs without a rotor ([rotor] enabled = false in its configuration)")
+
+    def rotor_problem(e: RotorError) -> JSONResponse:
+        extra = {"problems": e.detail.split("; ")} if e.status == 422 else {}
+        return problem(e.status, e.title, e.detail, **extra)
+
+    def with_etag(body: dict, status: int = 200) -> JSONResponse:
+        return JSONResponse(body, status_code=status, headers={"etag": f'"{body["schedule_etag"]}"'})
+
+    @app.get("/api/v1/rotor")
+    async def rotor_get() -> JSONResponse:
+        """State, pose, schedule (with its ETag) and counters."""
+        return with_etag(engine.rotor.info()) if engine.rotor is not None else no_rotor()
+
+    @app.put("/api/v1/rotor/schedule", dependencies=[Depends(writer)])
+    async def rotor_schedule_put(body: ScheduleModel, if_match: str | None = Header(default=None)) -> JSONResponse:
+        """Replace the schedule. It is kept on disk and wins over the config file until DELETE."""
+        if engine.rotor is None:
+            return no_rotor()
+        if if_match is not None and if_match.strip('"') != engine.rotor.schedule.etag():
+            return problem(412, "Precondition failed", "the schedule changed since you read it; read it again")
+        try:
+            return with_etag(engine.rotor.set_schedule(Schedule.from_dict(body.model_dump())))
+        except RotorError as e:
+            return rotor_problem(e)
+
+    @app.delete("/api/v1/rotor/schedule", dependencies=[Depends(writer)])
+    async def rotor_schedule_delete() -> JSONResponse:
+        """Back to the schedule of the config file."""
+        return with_etag(engine.rotor.reset_schedule()) if engine.rotor is not None else no_rotor()
+
+    @app.post("/api/v1/rotor/home", dependencies=[Depends(writer)])
+    async def rotor_home() -> JSONResponse:
+        """Start homing (202). A running tour starts again from home once homing ends. Follow the rotor events."""
+        if engine.rotor is None:
+            return no_rotor()
+        try:
+            return with_etag(engine.rotor.request_home(), 202)
+        except RotorError as e:
+            return rotor_problem(e)
+
+    @app.post("/api/v1/rotor/goto", dependencies=[Depends(writer)])
+    async def rotor_goto(body: GotoRequest) -> JSONResponse:
+        """Start a move (202). The schedule switches to manual, so a tour does not take the rotor back."""
+        if engine.rotor is None:
+            return no_rotor()
+        try:
+            return with_etag(engine.rotor.request_goto(body.deg), 202)
+        except RotorError as e:
+            return rotor_problem(e)
+
+    @app.post("/api/v1/rotor/stop", dependencies=[Depends(writer)])
+    async def rotor_stop() -> JSONResponse:
+        """Stop now. The schedule switches to manual."""
+        return with_etag(await engine.rotor.request_stop()) if engine.rotor is not None else no_rotor()
 
     @app.get("/api/v1/asyncapi.json")
     async def asyncapi_doc() -> dict:

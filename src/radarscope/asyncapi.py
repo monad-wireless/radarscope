@@ -23,6 +23,19 @@ _TRACK = {
         "coasting": {"type": "boolean", "description": "True while the track is predicted without a measurement."},
     },
 }
+_ROTOR_POSE = {
+    "type": "object",
+    "description": "Present only when the service has a rotor. The pose of the pan rotor at this frame.",
+    "properties": {
+        "deg": {"type": ["number", "null"], "description": "The firmware's angle; 0 is the hall edge and the pose stored in the scene. Null before homing."},
+        "turn_deg": {"type": ["number", "null"], "description": "Turn of the radar counter-clockwise seen from above (sign x deg). Rotate the radar's frame by it before placing points on the plan."},
+        "moving": {"type": "boolean", "description": "True from the command until the firmware reports done. Moving frames smear: do not accumulate them."},
+        "settled": {"type": "boolean", "description": "Still for at least settle_s after the last move."},
+        "home": {"type": "boolean", "description": "Settled at 0 deg. Only these frames feed the room model and the activity journal."},
+        "dwell_id": {"type": "integer", "description": "Grows by one at each arrival. A new value starts a new pipeline window, so tracks and still targets restart."},
+        "homed": {"type": "boolean"}, "phase": {"enum": ["idle", "homing", "moving", "dwell", "hold", "rest", "paused", "error"]},
+    },
+}
 _DATA = {
     "config": {
         "type": "object",
@@ -46,6 +59,7 @@ _DATA = {
             "tracks": {"type": "array", "items": _TRACK},
             "doppler": {"type": "array", "description": "Per speed bin, summed SNR (dB) of the moving points. Bin k is (k - n/2) x speed_bin_ms.", "items": {"type": "integer"}},
             "service_ms": {"type": ["number", "null"], "description": "Delay inside the service for this frame."},
+            "rotor": _ROTOR_POSE,
         },
     },
     "labels": {
@@ -62,6 +76,7 @@ _DATA = {
                 "repeat_per_min": {"type": ["number", "null"], "description": "Rate of a repeating slow motion. A candidate for breathing, not confirmed."},
                 "repeat_score": {"type": ["number", "null"]}}}},
             "quality": {"type": "object", "description": "Frame rate, lost frames, the radar's timing and temperature, the service delay."},
+            "rotor": _ROTOR_POSE,
         },
     },
     "activity": {
@@ -79,6 +94,17 @@ _DATA = {
             "line": {"type": "array", "description": "path: [x, y, seconds from its start] in the plan's frame.", "items": {"type": "array", "items": _NUM}},
             "repeat_per_min": {"type": ["number", "null"], "description": "stay_end: median rate of the repeating slow motion. A candidate for breathing."},
             "pose": {"type": "object", "description": "The radar's pose in the plan when the entry was written."},
+        },
+    },
+    "rotor": {
+        "type": "object",
+        "description": "A change of the pan rotor: connected, boot, start, done, dwell, rest, paused, error, schedule. Opt-in: ask for types=rotor.",
+        "properties": {
+            **_ROTOR_POSE["properties"],
+            "reason": {"type": "string"}, "target_deg": {"type": ["number", "null"]}, "cmd": {"type": ["string", "null"]},
+            "mode": {"enum": ["manual", "sectors"]}, "tours": {"type": "integer"},
+            "next_move_t": {"type": ["number", "null"], "description": "Unix time of the next planned move, or null."},
+            "connected": {"type": "boolean"}, "error": {"type": ["string", "null"]},
         },
     },
     "status": {"type": "object", "description": "Stream state, sent when a stream ends or fails.",
@@ -101,7 +127,7 @@ def document() -> dict:
         "asyncapi": "3.0.0",
         "info": {"title": "radarscope event stream", "version": __version__,
                  "description": "CloudEvents 1.0 (structured JSON) from one TI IWR6843 radar. The same events on two transports: "
-                                "Server-Sent Events and WebSocket. Query `types` selects event types (default: config, labels, status). "
+                                "Server-Sent Events and WebSocket. Query `types` selects event types (default: config, labels, status, activity; frame and rotor only on request). "
                                 "Reconnect with the last sequence (`Last-Event-ID` header, or `after` on the WebSocket) to get what was missed."},
         "servers": {"sse": {"host": "{host}:8765", "protocol": "http", "variables": {"host": {"default": "monad-radar01.local"}}},
                     "ws": {"host": "{host}:8765", "protocol": "ws", "variables": {"host": {"default": "monad-radar01.local"}}}},

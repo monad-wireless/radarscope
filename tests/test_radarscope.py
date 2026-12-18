@@ -357,7 +357,8 @@ def test_service_api_validates_applies_and_streams(profile, tmp_path: Path):
         applied = client.put("/api/v1/config", json={"cfg": packaged_profiles()["low_latency"].text})
         assert applied.status_code == 202 and applied.json()["origin"] == "raw" and engine.profiles["raw"].n_doppler == 32
         doc = client.get("/api/v1/asyncapi.json").json()
-        assert doc["asyncapi"] == "3.0.0" and set(doc["components"]["messages"]) == {"config", "frame", "labels", "status", "activity"}
+        assert doc["asyncapi"] == "3.0.0"
+        assert set(doc["components"]["messages"]) == {"config", "frame", "labels", "status", "activity", "rotor"}
         assert client.get("/api/v1/events?types=nope").status_code == 400
         labels = client.get("/api/v1/labels").json()
         assert labels["type"] == "dev.radarscope.labels.v1" and labels["specversion"] == "1.0" and labels["data"]["scene"] == "empty"

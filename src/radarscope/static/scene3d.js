@@ -36,3 +36,10 @@ export function axes() {
 // A floor point of the radar's frame, in the plan's frame, and back.
 export function toPlan(x, y) { const p = S.info.pose, {s, b} = axes(); return [p.x + x * s[0] + y * b[0], p.y + x * s[1] + y * b[1]]; }
 export function toRadar(px, py) { const p = S.info.pose, {s, b} = axes(), dx = px - p.x, dy = py - p.y; return [dx * s[0] + dy * s[1], dx * b[0] + dy * b[1]]; }
+// A point of a radar that a rotor turned by turnDeg (counter-clockwise from above), in the frame of the radar at 0 deg,
+// which is the frame the stored pose describes. A mirrored frame sees the same physical turn the other way round.
+export function turnLocal(turnDeg) { return (S.info.pose.mirror ? -1 : 1) * (turnDeg || 0) * Math.PI / 180; }
+export function turnXY(x, y, turnDeg) {
+  const a = turnLocal(turnDeg); if (!a) return [x, y];
+  return [x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a)];
+}

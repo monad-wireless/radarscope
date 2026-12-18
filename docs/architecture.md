@@ -60,6 +60,18 @@ Added on 2026-12-16:
 | `pgsink.py` | Follow the journal and push it into PostgreSQL with MobilityDB. `statements` (event to SQL) is pure; `PgDb` is the only code that needs psycopg. | `journal.py` |
 | `static/twin.js` | The Live view: the room in 3D (three.js) and as a floor plan, the tools that edit the plan, the activity list. | `scene3d.js` |
 
+Added on 2026-12-17:
+
+| Module | Responsibility | Depends on |
+|---|---|---|
+| `rotor.py` | The pan rotor: `Schedule` (pure checks and tour order), `SerialLink` and `FakeLink` (the firmware's line protocol), `Rotor` (one command in flight, state from the firmware's events, the automatic tour with an injected clock, `pose()` for each frame). | pyserial |
+
+**A turn is a pose change, not a configuration change.** The stored scene pose is the pose at 0 deg; the
+rotor's angle is a runtime offset carried by each frame. No `config` event marks a turn: a consumer reads
+`config` as a new stream. The engine instead starts a new pipeline window at each settled arrival
+(`dwell_id`), because a turn changes the whole static scene the clutter removal and the still-target stage
+learned. The room model and the activity journal stay valid by taking only settled frames at 0 deg.
+
 **Derive, then store.** `activity.py` turns a frame's state into events and touches no file. `journal.py`
 stores them and knows nothing about radar data. The engine joins the two in one line. A later consumer
 (a database loader, a classifier of postures) reads the journal or the event stream and needs no change

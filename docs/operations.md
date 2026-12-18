@@ -184,6 +184,59 @@ Metrics: `radarscope_database_connected`, `radarscope_database_lag_events`, `rad
 Test against a real database: set `RADARSCOPE_TEST_DATABASE_URL` to a DISPOSABLE PostGIS + MobilityDB
 (the test drops and creates the three tables) and run `uv run --extra postgres pytest tests/test_pgsink.py`.
 
+## Pan rotor
+
+A rotor turns the radar so one board can look at several sectors. The hardware, the firmware (`rotor-fw`,
+ESP32-C5) and the build manual are in monad-knowledge `infra/hardware/radar-mount/` and
+`publications/isk-rotor-guide/`. **Nothing of it has run together yet**: the service was tested against an
+in-memory copy of the firmware's protocol (`FakeLink`).
+
+1. Flash `rotor-fw` 0.2 or later (an older firmware does not echo request ids, and the service needs them).
+2. On the radar host, find the board: `ls /dev/serial/by-id/`. Use that path, never `/dev/ttyACM0`. The
+   service user needs the `dialout` group, as for the radar.
+3. Configure it, start in manual mode:
+
+```toml
+[rotor]
+enabled = true
+port = "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_<MAC>-if00"
+sign = 1          # +1: a + angle turns the radar counter-clockwise seen from above
+mode = "manual"
+```
+
+4. Commission it, with the token in `X-Radarscope-Token`:
+   - `POST /api/v1/rotor/home`, then follow `GET /api/v1/events?types=rotor` until `done`.
+   - `POST /api/v1/rotor/goto {"deg": 30}`. Watch the platter. If it turned clockwise seen from above, set
+     `sign = -1` and restart.
+   - Measure the steps per turn on the firmware (its README) before you trust angles to a degree.
+5. Set a schedule, either in the config file (the start schedule) or with `PUT /api/v1/rotor/schedule`
+   (kept in `<recording dir>/_state/rotor.json`, wins over the file until `DELETE /api/v1/rotor/schedule`):
+
+```json
+{"mode": "sectors", "sectors": [-60, 0, 60], "dwell_s": 60, "cycle_every_s": 900, "rest_deg": 0}
+```
+
+That rests at 0 deg and makes one tour of three sectors every 15 min. `cycle_every_s = 0` tours without a
+rest. `dwell_s` must be at least the pipeline's warm-up (`min_window_s`, 12 s): each arrival starts a new
+window, and a dwell shorter than the warm-up never gives a still-target decision.
+
+What the rotor changes in the rest of the service:
+
+| Part | With a rotor |
+|---|---|
+| Live frames, `labels`, `frame` events | Carry `rotor` (`deg`, `turn_deg`, `moving`, `settled`, `home`, `dwell_id`) |
+| Pipeline window | Starts again at every settled arrival: tracks and still targets restart |
+| Room model | Only settled frames at 0 deg (the stored pose) |
+| Activity journal and database | Only settled frames at 0 deg, once the new window is ready. The meanings stay those of a fixed radar: a gap is a gap, whatever its cause |
+| Recordings and archive | The sidecar has a `rotor` list: each change of angle or motion with its time |
+| A replay | Carries no rotor pose. The tour pauses while a replay plays |
+| A dead or unhomed rotor board | No frame is "settled at 0 deg", so the room model and the journal get nothing until it is back. Watch `radarscope_rotor_connected` and `radarscope_rotor_homed` |
+| A return to 0 deg | Walks open when the radar turned away end at their last seen point; stays end when the time away is longer than 20 s; time away does not count toward `vacant` |
+
+The rotor keeps its link open and tries again every 5 s. A board reset (`boot`) clears `homed`; the tour
+homes again by itself. Metrics: `radarscope_rotor_connected`, `_homed`, `_moving`, `_deg`,
+`_moves_total`, `_homes_total`, `_errors_total`, `_connects_total`.
+
 ## Troubleshooting
 
 | Symptom | Cause | Action |

@@ -34,6 +34,20 @@
 
     [classifier]                            # any field of pipeline.Settings
     motion_db = 18.0
+
+    [rotor]                                   # a pan rotor under the radar (ESP32-C5, rotor-fw); off unless enabled
+    enabled = false
+    port = "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_XX:XX:XX:XX:XX:XX-if00"
+    sign = 1                                  # +1: a + angle turns the radar counter-clockwise seen from above; check it
+    mode = "manual"                           # manual | sectors: the schedule it starts with (the API can change it)
+    sectors = [-60, 0, 60]
+    order = "pingpong"                        # pingpong | cycle
+    dwell_s = 60                              # still time at each sector; at least the pipeline's warm-up
+    settle_s = 1
+    cycle_every_s = 0                         # 0: tours back to back; > 0: rest at rest_deg, one tour every N s
+    rest_deg = 0
+    home_every_cycles = 20
+    hold_while_tracking_s = 0                 # > 0: stay while a body is tracked, up to this much longer
 """
 
 from __future__ import annotations
@@ -44,6 +58,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from .pipeline import Settings
+from .rotor import RotorSettings, Schedule
 from .sources import DEFAULT_CLI_PORT, DEFAULT_DATA_PORT
 
 
@@ -69,13 +84,30 @@ class Config:
     database_floor: str = ""
     database_source: str = ""
     settings: Settings = field(default_factory=Settings)
+    rotor: RotorSettings = field(default_factory=RotorSettings)
+
+
+def _rotor(raw: dict, settings: Settings) -> RotorSettings:
+    sched_keys = {f.name for f in fields(Schedule)}
+    if extra := set(raw) - {"enabled", "port", "sign"} - sched_keys:
+        raise ValueError(f"unknown [rotor] keys: {sorted(extra)}")
+    sign = float(raw.get("sign", 1))
+    if sign not in (1.0, -1.0):
+        raise ValueError("[rotor] sign must be 1 or -1")
+    rs = RotorSettings(enabled=bool(raw.get("enabled", False)), port=str(raw.get("port", "")), sign=sign,
+                       schedule=Schedule.from_dict({k: v for k, v in raw.items() if k in sched_keys}))
+    if rs.enabled and not rs.port:
+        raise ValueError("[rotor] enabled needs a port (a /dev/serial/by-id path)")
+    if p := rs.schedule.problems(settings.min_window_s):
+        raise ValueError("[rotor] " + "; ".join(p))
+    return rs
 
 
 def load_config(path: Path | None) -> Config:
     if path is None:
         return Config(token=os.environ.get("RADARSCOPE_TOKEN", ""), database_url=os.environ.get("RADARSCOPE_DATABASE_URL", ""))
     raw = tomllib.loads(path.read_text())
-    known = {"source", "profile", "server", "recording", "archive", "classifier", "database"}
+    known = {"source", "profile", "server", "recording", "archive", "classifier", "database", "rotor"}
     db = raw.get("database", {})
     if extra := set(db) - {"url", "floor", "source"}:
         raise ValueError(f"unknown [database] keys: {sorted(extra)}")
@@ -92,6 +124,7 @@ def load_config(path: Path | None) -> Config:
     cls = raw.get("classifier", {})
     if extra := set(cls) - names:
         raise ValueError(f"unknown [classifier] keys: {sorted(extra)}")
+    settings = Settings(**cls)
     return Config(
         ssh_host=src.get("ssh_host", ""),
         cli_port=src.get("cli_port", DEFAULT_CLI_PORT),
@@ -111,5 +144,6 @@ def load_config(path: Path | None) -> Config:
         database_url=os.environ.get("RADARSCOPE_DATABASE_URL", db.get("url", "")),
         database_floor=db.get("floor", ""),
         database_source=db.get("source", ""),
-        settings=Settings(**cls),
+        settings=settings,
+        rotor=_rotor(raw.get("rotor", {}), settings),
     )

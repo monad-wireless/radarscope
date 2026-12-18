@@ -26,7 +26,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 
-TYPES = ("config", "frame", "labels", "status", "activity")
+TYPES = ("config", "frame", "labels", "status", "activity", "rotor")
+OPT_IN = frozenset({"frame", "rotor"})  # sent only when asked for: frame is high-rate, rotor came later (v1 subscribers keep their default)
 PREFIX = "dev.radarscope."
 
 
@@ -95,9 +96,9 @@ class EventBus:
 
 
 def parse_types(raw: str | None) -> frozenset[str]:
-    """``types=labels,config`` -> the set; absent -> every type except ``frame``."""
+    """``types=labels,config`` -> the set; absent -> every type except the opt-in ones (``frame``, ``rotor``)."""
     if not raw:
-        return frozenset(t for t in TYPES if t != "frame")
+        return frozenset(t for t in TYPES if t not in OPT_IN)
     want = frozenset(x.strip() for x in raw.split(",") if x.strip())
     if bad := want - set(TYPES):
         raise ValueError(f"unknown event types {sorted(bad)}; known: {list(TYPES)}")

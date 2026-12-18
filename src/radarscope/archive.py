@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from .protocol import RECORD
+from .recorder import note_rotor
 
 log = logging.getLogger("radarscope.archive")
 GB = 1e9
@@ -49,7 +50,7 @@ class Archive:
         return self._path if self._fh is not None else None
 
     def write(self, t_host: float, pkt: bytes, scene: str, lost: int, profile_name: str, config_id: str,
-              profile_text: str, source_name: str) -> bool:
+              profile_text: str, source_name: str, rotor: dict | None = None) -> bool:
         """Append one record. True when this call opened a new segment (the caller then prunes)."""
         key = (int(t_host // self.segment_s), config_id)
         if key == self._failed:
@@ -79,6 +80,11 @@ class Archive:
         if scene != self._last_scene:
             m["scenes"].append({"t_unix": t_host, "scene": scene})
             self._last_scene = scene
+        if note_rotor(m, t_host, rotor):
+            try:  # about once per dwell: a crash or a power cut must not take the segment's angles with it
+                self._sidecar()
+            except OSError as e:
+                self.error = f"{type(e).__name__}: {e}"
         return opened
 
     def _open(self, t_host: float, key: tuple[int, str], profile_name: str, profile_text: str, source_name: str) -> None:

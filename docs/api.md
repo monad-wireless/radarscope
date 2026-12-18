@@ -80,7 +80,7 @@ count that is not a multiple of 4, chirps over 50 % of the period.
 
 | Query | Meaning |
 |---|---|
-| `types=labels,config` | Event types to receive. Default: `config,labels,status`. `frame` is one event per radar frame |
+| `types=labels,config` | Event types to receive. Default: `config,labels,status,activity`. `frame` (one event per radar frame) and `rotor` come only on request |
 | `after=<sequence>` | Send what the service still holds after that sequence (SSE: the `Last-Event-ID` header does the same, and a browser `EventSource` sends it by itself) |
 
 ```json
@@ -95,6 +95,13 @@ count that is not a multiple of 4, chirps over 50 % of the period.
 | `labels` | Once per second | `t`, `frame_number`, `config_id`, `mode`, `ready`, `scene`, `people`, `tracks[]`, `parked[]`, `still[]`, `quality` |
 | `frame` | Every radar frame | `t`, `frame_number`, `config_id`, `scene`, `people`, `points[]`, `tracks[]`, `doppler[]`, `service_ms` |
 | `status` | When a stream ends or fails | The stream status object |
+| `activity` | An entry of the activity journal | See "Activity journal" |
+| `rotor` | A change of the pan rotor (only with a rotor) | The rotor pose (below) plus `reason`, `target_deg`, `cmd`, `mode`, `tours`, `next_move_t`, `connected`, `error` |
+
+With a rotor, `frame` and `labels` also carry `rotor`: `deg` (firmware angle, 0 = the stored scene pose),
+`turn_deg` (counter-clockwise from above), `moving`, `settled`, `home` (settled at 0 deg), `dwell_id` (a new
+value starts a new pipeline window), `homed`, `phase`. Rotate a frame's coordinates by `turn_deg` before you
+place them with the stored pose.
 
 What a client can rely on:
 
@@ -118,6 +125,34 @@ checked it against a head count. `docs/signal-processing.md` says how each label
 |---|---|
 | `GET /api/v1/labels` | The newest `labels` event, for a client that polls. `503` problem before the first one |
 | `GET /api/v1/stats` | Events emitted and dropped, subscribers, the service delay (p50, p95, max over the last 600 frames), the radar's own timing of the last frame |
+
+### Rotor
+
+Only when the service has a pan rotor (`[rotor] enabled = true`); else every path answers `404`. Writes need
+the token. Moves are asynchronous: the answer is `202` and the state, and the `rotor` events say when the
+rotor stands still. Errors are problem details: `503` not connected, `409` not homed or busy, `422` a request
+the rotor cannot run (`problems[]` for a schedule), `412` a stale `If-Match`, `504` no answer from the board.
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /api/v1/rotor` | – | `connected`, `homed`, `moving`, `deg`, `target_deg`, `phase`, `dwell_id`, `tours`, `next_move_t`, `busy`, `pose`, `counters`, `schedule`, `schedule_origin` (`config` or `stored`), `firmware`. Header `ETag` of the schedule |
+| `PUT /api/v1/rotor/schedule` | a schedule | `200` and the state. Kept on disk; wins over the config file |
+| `DELETE /api/v1/rotor/schedule` | – | Back to the schedule of the config file |
+| `POST /api/v1/rotor/home` | – | `202`. A running tour starts again from home afterwards |
+| `POST /api/v1/rotor/goto` | `{"deg": 30}` | `202`. The schedule switches to `manual` |
+| `POST /api/v1/rotor/stop` | – | `200`. Stops the move; the schedule switches to `manual` |
+
+| Schedule field | Default | Meaning |
+|---|---|---|
+| `mode` | `manual` | `manual`: API commands only. `sectors`: tours of the sectors |
+| `sectors` | `[-60, 0, 60]` | Angles of one tour, \|deg\| ≤ 165 |
+| `order` | `pingpong` | `pingpong`: every other tour backwards, the end sector is not visited twice. `cycle`: always as listed |
+| `dwell_s` | 60 | Still time at each sector after settling. At least `min_window_s` (12 s) |
+| `settle_s` | 1 | After a move, before frames count as still |
+| `cycle_every_s` | 0 | 0: tours back to back. > 0: rest at `rest_deg` and start one tour every this many seconds |
+| `rest_deg` | 0 | Where the rotor waits between tours |
+| `home_every_cycles` | 20 | Home again after this many tours; 0: only when the angle is unknown |
+| `hold_while_tracking_s` | 0 | > 0: stay on a sector while a body is tracked, up to this much longer |
 
 ### Delay
 

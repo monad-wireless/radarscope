@@ -26,6 +26,7 @@ from .profile import CLASSIFYING, DEFAULT, PACKAGED, Profile
 from .protocol import PacketError, parse_packet
 from .recorder import Recorder
 from .room import Annotations, RoomModel
+from .rotor import Rotor
 from .scene import Scene
 from .sources import ReplaySource, Source, SourceError
 
@@ -49,6 +50,9 @@ class Engine:
     archive: Archive | None = None  # every live frame, in segments with a retention limit; None: off
     # (source name, floor, connect): push the activity journal to a database; None: the journal stays on disk only
     database: tuple[str, str | None, Callable[[], Awaitable[Db]]] | None = None
+    # a pan rotor under the radar; None: the radar stands still. Live frames carry its pose, a new dwell starts a new
+    # window, and the room model and the activity journal take only settled frames at 0 deg (the stored pose)
+    rotor: Rotor | None = None
 
     def __post_init__(self) -> None:
         self._prune: asyncio.Future | None = None
@@ -74,6 +78,11 @@ class Engine:
         # how each profile came to be: packaged, designed from a request, or raw commands from a client
         self.origins: dict[str, dict] = {n: {"origin": "packaged", "title": PACKAGED.get(n, n)} for n in self.profiles}
         self.applied_unix = time.time()
+        self._dwell_seen: int | None = None
+        self.rotor_pose: dict | None = None  # the rotor's pose at the newest live frame
+        if self.rotor is not None:
+            self.rotor.emit = self.bus.emit
+            self.rotor.occupied = lambda: bool(self.last is not None and self.last.tracks)
 
     # -- the configuration as the service API shows it -----------------------------
 
@@ -104,6 +113,7 @@ class Engine:
                        "repeat_score": t.breath_quality, "move_mm": t.move_mm, "cycle_cv": t.cycle_cv} for t in stills],
             "quality": {"fps": self.status["fps"], "lost_frames": state.lost_frames, "bad_packets": self.status["bad_packets"],
                         "radar": state.radar, "service_latency": self.latency.summary()},
+            **({"rotor": self.rotor_pose} if self.rotor_pose is not None else {}),
         }
 
     # -- room model on disk --------------------------------------------------------
@@ -185,6 +195,13 @@ class Engine:
 
     # -- loop ----------------------------------------------------------------------
 
+    def _new_pipeline(self, name: str, mode: str) -> Pipeline:
+        # a profile a client sent classifies; room_scan does not
+        p = Pipeline(self.profiles[name], self.settings, classify=name in CLASSIFYING or name not in PACKAGED)
+        # live: the still-target stage (tens of ms once per second) runs in a worker thread, so no frame waits for it
+        p.defer_still = self.defer_still and mode == "live"
+        return p
+
     def _next_source(self) -> tuple[Source, str, str]:
         if self._pending is not None:
             kind, arg = self._pending
@@ -206,11 +223,12 @@ class Engine:
             self._switch.clear()
             source, name, mode = self._next_source()
             profile = self.profiles[name]
-            # a new stream, a new window. A profile a client sent classifies; room_scan does not.
-            self.pipeline = Pipeline(profile, self.settings, classify=name in CLASSIFYING or name not in PACKAGED)
-            # live: the still-target stage (tens of ms once per second) runs in a worker thread, so no frame waits for it
-            self.pipeline.defer_still = self.defer_still and mode == "live"
+            self.pipeline = self._new_pipeline(name, mode)  # a new stream, a new window
             still_task: asyncio.Task | None = None
+            rotor = self.rotor if mode == "live" else None  # a replay is another time: the rotor's pose now is not its pose
+            if self.rotor is not None:
+                self.rotor.set_live(mode == "live")  # the automatic tour pauses during a replay
+            self.rotor_pose, self._dwell_seen = None, None
             self.applied_unix = time.time()
             if mode == "live" and name != self.room.profile_name:
                 self.save_room()
@@ -233,11 +251,20 @@ class Engine:
                             self.status["bad_packets"] += 1
                             log.warning("dropped a packet: %s", e)
                             continue
+                        rp = self.rotor_pose = rotor.pose() if rotor is not None else None
+                        if rp is not None and rp["settled"] and rp["dwell_id"] != self._dwell_seen:
+                            # the rotor arrived and settled: a new static scene, so a new window (tracks, clutter, still targets)
+                            if self._dwell_seen is not None:
+                                self.pipeline = self._new_pipeline(name, mode)
+                                still_task = None
+                            self._dwell_seen = rp["dwell_id"]
+                        # with a rotor, the room model and the journal take settled frames at 0 deg only (the stored pose)
+                        at_home = rp is None or rp["home"]
                         state = self.pipeline.push(frame)
                         if self.pipeline.still_job is not None and (still_task is None or still_task.done()):
                             job, self.pipeline.still_job = self.pipeline.still_job, None
                             still_task = asyncio.create_task(self._still(self.pipeline, job))
-                        if mode == "live":
+                        if mode == "live" and at_home:
                             self.room.add(frame, [t for t in state.targets if t.kind == "still" and not t.echo and not t.regular])
                             if self.room.frames % save_every == 0:
                                 await asyncio.to_thread(self.save_room)
@@ -250,9 +277,9 @@ class Engine:
                             self.status["fps"] = round(n_mark / (now - t_mark), 2)
                             t_mark, n_mark = now, 0
                         breath = next((t.breath_per_min for t in state.targets if t.breath_per_min), None)
-                        self.recorder.write(t_host, pkt, state.scene, state.lost_frames, breath)
+                        self.recorder.write(t_host, pkt, state.scene, state.lost_frames, breath, rp)
                         if mode == "live" and self.archive is not None and self.archive.write(
-                                t_host, pkt, state.scene, state.lost_frames, name, profile.config_id, profile.text, source.name):
+                                t_host, pkt, state.scene, state.lost_frames, name, profile.config_id, profile.text, source.name, rp):
                             # a new segment: apply the retention limits, off the frame path
                             self._prune = asyncio.ensure_future(asyncio.to_thread(self.archive.prune))
                         msg = state.to_json()
@@ -263,8 +290,15 @@ class Engine:
                         if age_ms is not None:
                             self.latency.add(age_ms)
                         msg["service_ms"] = round(age_ms, 2) if age_ms is not None else None
-                        # the journal follows the live room only: a replay is another time, and often another place
-                        happened = self.journal.append(self.activity.update(state)) if mode == "live" else []
+                        if rp is not None:
+                            msg["rotor"] = rp
+                        # the journal follows the live room only: a replay is another time, and often another place.
+                        # With a rotor: only at 0 deg, and only once the new window is ready, or a turn away would end
+                        # every stay and a still body would look like a new arrival after each tour.
+                        journal = mode == "live" and at_home and (rp is None or state.ready)
+                        if rp is not None and not journal:
+                            self.activity.suspend()  # the next fed frame first closes what the unwatched time ended
+                        happened = self.journal.append(self.activity.update(state)) if journal else []
                         if happened:
                             msg["activity"] = [{k: v for k, v in ev.items() if k != "line"} for ev in happened]
                             for ev in happened:
@@ -275,7 +309,8 @@ class Engine:
                         self.bus.emit("frame", {"t": state.t, "frame_number": state.frame_number, "config_id": profile.config_id,
                                                 "scene": state.scene, "people": state.people, "points": state.points,
                                                 "tracks": [{k: v for k, v in t.items() if k != "trail"} for t in state.tracks],
-                                                "doppler": state.doppler, "service_ms": msg["service_ms"]}, state.t)
+                                                "doppler": state.doppler, "service_ms": msg["service_ms"],
+                                                **({"rotor": rp} if rp is not None else {})}, state.t)
                         if self.counters["frames"] % label_every == 0:
                             self.bus.emit("labels", self.labels(state), state.t)
                         if self._switch.is_set():

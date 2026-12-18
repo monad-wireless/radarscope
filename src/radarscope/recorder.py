@@ -57,7 +57,8 @@ class Recorder:
         self._last_scene = None
         return self._path
 
-    def write(self, t_host: float, pkt: bytes, scene: str, lost: int, breath_per_min: float | None) -> None:
+    def write(self, t_host: float, pkt: bytes, scene: str, lost: int, breath_per_min: float | None,
+              rotor: dict | None = None) -> None:
         if self._fh is None:
             return
         self._fh.write(RECORD.pack(t_host, len(pkt)) + pkt)
@@ -69,6 +70,7 @@ class Recorder:
         if scene != self._last_scene:
             m["scenes"].append({"t_unix": t_host, "scene": scene, "breath_per_min": breath_per_min})
             self._last_scene = scene
+        note_rotor(m, t_host, rotor)
 
     def stop(self) -> dict:
         if self._fh is None or self._path is None:
@@ -79,3 +81,19 @@ class Recorder:
         self._meta["file"] = self._path.name
         self._path.with_suffix(".json").write_text(json.dumps(self._meta, indent=2) + "\n")
         return self._meta
+
+
+def note_rotor(meta: dict, t_host: float, rotor: dict | None) -> bool:
+    """Append the rotor's angle to a sidecar when it changes, so a later reader knows where each frame looked.
+
+    The record format has no field for it; without this list a frame of a turning radar is not usable later.
+    True when an entry was added (the archive then rewrites its sidecar, so a crash keeps the angles).
+    """
+    if rotor is None:
+        return False
+    key = (rotor["turn_deg"], rotor["moving"])
+    log = meta.setdefault("rotor", [])
+    if log and (log[-1]["turn_deg"], log[-1]["moving"]) == key:
+        return False
+    log.append({"t_unix": t_host, "deg": rotor["deg"], "turn_deg": rotor["turn_deg"], "moving": rotor["moving"]})
+    return True
