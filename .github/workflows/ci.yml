@@ -44,7 +44,7 @@ jobs:
         run: |
           for py in 3.12 3.13 3.14; do
             echo "::group::Python $py"
-            uv run --locked --python "$py" pytest -q
+            uv run --locked --extra postgres --python "$py" pytest -q
             echo "::endgroup::"
           done
       - name: The reader runs on a bare Python with pyserial only
